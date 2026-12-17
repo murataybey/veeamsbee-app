@@ -520,6 +520,159 @@ export async function listVmFolders() {
     return list;
 }
 
+// ZAMANLANMIŞ raporların sade içeriği: dönemde (son N gün) ÇALIŞAN job koşuları,
+// makine adı + Success/Warning/Failed. Başka hiçbir şey yok — detaylı envanter
+// raporu (customerReport) web ekranındaki manuel rapor için kalır.
+// Veri kaynağı /api/v1/sessions (+ taskSessions): restore point taraması yapılmaz,
+// bu yüzden saniyeler sürer ve ortak (çok müşterili) job'larda makine süzmesi
+// görev listesinden yapılır.
+export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = null, folderSpec = null) {
+    const q = trLower(String(name));
+    const nDays = Number(days) >= 1 && Number(days) <= 90 ? Number(days) : 1;
+    const out = {
+        query: String(name), days: nDays, types: types || 'all',
+        vmFilter: vmSpec || null, folder: folderSpec || null,
+        generatedAt: new Date().toISOString(), servers: [],
+    };
+    for (const srv of listServers()) {
+        if (srv.product && srv.product !== 'vbr') continue;
+        const sres = { server: srv.name, sessions: [], warnings: [] };
+        out.servers.push(sres);
+        try {
+            const auth = await getToken(srv);
+            let vmMatch = vmMatcher(vmSpec);
+            if (folderSpec) {
+                const fnames = await folderVmNames(srv, auth, folderSpec);
+                sres.folderVmCount = fnames.size;
+                // Klasör kapsamı alınamadıysa rapor ÜRETİLMEZ (kapalı düşüş): sessizce
+                // job-adı eşleşmesine inmek, ortak job'da BAŞKA müşterilerin
+                // makinelerini bu müşterinin mailine sızdırır
+                if (!fnames.size) {
+                    throw new Error(`"${folderSpec}" klasörünün makine listesi alınamadı (klasör adı hatalı ya da vCenter envanterine geçici erişilemiyor) — bu sunucunun raporu üretilmedi.`);
+                }
+                const patMatch = vmMatch;
+                const clean = (raw) => trLower(String(raw || '')).replace(/\s*\([^)]*\)\s*$/, '').replace(/[_-]rep(lica)?$/i, '');
+                vmMatch = (raw) => fnames.has(clean(raw)) || (patMatch ? patMatch(raw) : false);
+            }
+            // Ada göre modda eşleşme detaylı raporla aynı genişlikte olsun: job adı
+            // q'yu içermese de job'ın kapsam nesneleri (klasör/resource pool/VM) içerebilir
+            let cfgMatchIds = null;
+            if (!vmMatch) {
+                const cfgRes = await restGet(srv, auth, '/api/v1/jobs?limit=500', 60000).catch(() => null);
+                cfgMatchIds = new Set();
+                for (const c of cfgRes?.json?.data || []) {
+                    const inc = c?.virtualMachines?.includes || [];
+                    if (trLower(c?.name || '').includes(q) || inc.some((o) => trLower(o?.name || '').includes(q))) {
+                        cfgMatchIds.add(c.id);
+                    }
+                }
+            }
+            const cutoff = Date.now() - nDays * 86400000;
+            // Oturumlar yeniden eskiye sayfalanır; pencerenin dışına çıkınca durulur.
+            // Sayfalar arası kayma olabileceğinden oturumlar id ile teklenir.
+            const sessions = [];
+            const seenSes = new Set();
+            let reachedCutoff = false;
+            outer: for (let skip = 0, page = 0; page < 24; page++, skip += 500) {
+                const sUrl = `/api/v1/sessions?limit=500&skip=${skip}&orderColumn=CreationTime&orderAsc=false`;
+                let res = await restGet(srv, auth, sUrl, 60000).catch(() => null);
+                if (!res || res.status !== 200) res = await restGet(srv, auth, sUrl, 60000).catch(() => null);
+                if (!res || res.status !== 200) {
+                    throw new Error(`Oturum listesi alınamadı: ${res ? 'HTTP ' + res.status : 'zaman aşımı/bağlantı hatası'}`);
+                }
+                const data = res.json?.data || [];
+                for (const x of data) {
+                    const t = x.creationTime ? new Date(x.creationTime).getTime() : 0;
+                    if (t < cutoff) { reachedCutoff = true; break outer; }
+                    if (x.id) {
+                        if (seenSes.has(x.id)) continue;
+                        seenSes.add(x.id);
+                    }
+                    sessions.push(x);
+                }
+                if (data.length < 500) { reachedCutoff = true; break; }
+            }
+            if (!reachedCutoff) {
+                sres.warnings.push(`Oturum geçmişi çok kalabalık: dönemin tamamı taranamadı, en yeni ${sessions.length} oturum değerlendirildi.`);
+            }
+            // Yalnız gerçek job koşuları (sistem oturumları değil); tür filtresi uygulanır
+            const wantType = (st) => (st === 'BackupJob' ? types !== 'replica' : st === 'ReplicaJob' ? types !== 'backup' : false);
+            const candidates = [];
+            for (const x of sessions) {
+                if (!wantType(x.sessionType)) continue;
+                const jobName = String(x.name || '').replace(/\s*\([^)]*\)\s*$/, '');
+                if (!vmMatch && !(trLower(jobName).includes(q) || (cfgMatchIds && cfgMatchIds.has(x.jobId)))) continue;
+                candidates.push({ x, jobName });
+            }
+            // Koşu başına görev listesi çağrısı yapılır; bütçe aşılırsa en yeniler kalır.
+            // NOT: job bazlı "ilgisiz" atlaması BİLEREK yok — retry koşuları yalnız
+            // önceki turda düşen makineleri içerir, tek koşudan job'a karar vermek
+            // müşterinin asıl koşusunu rapordan düşürür (çapraz incelemede kanıtlandı)
+            const FETCH_CAP = 250;
+            if (candidates.length > FETCH_CAP) {
+                sres.warnings.push(`Dönemde ${candidates.length} job koşusu var; en yeni ${FETCH_CAP} tanesi değerlendirildi.`);
+            }
+            const picked = candidates.slice(0, FETCH_CAP);
+            const collected = [];
+            for (let i = 0; i < picked.length; i += 4) {
+                await Promise.all(picked.slice(i, i + 4).map(async ({ x, jobName }) => {
+                    // Görevler 4×500 sayfalanır (500+ makineli ortak job kuyruğu kaybetmesin)
+                    const tasks = [];
+                    let taskTotal = null;
+                    for (let tskip = 0, tp = 0; tp < 4; tp++, tskip += 500) {
+                        const tUrl = `/api/v1/sessions/${encodeURIComponent(x.id)}/taskSessions?limit=500&skip=${tskip}`;
+                        let tRes = await restGet(srv, auth, tUrl, 90000).catch(() => null);
+                        if (!tRes || tRes.status !== 200) tRes = await restGet(srv, auth, tUrl, 90000).catch(() => null);
+                        if (!tRes || tRes.status !== 200) {
+                            if (tp === 0) { collected.push({ x, jobName, err: 'makine listesi alınamadı' }); return; }
+                            break;
+                        }
+                        const data = tRes.json?.data || [];
+                        taskTotal = tRes.json?.pagination?.total ?? taskTotal;
+                        tasks.push(...data);
+                        if (data.length < 500) break;
+                    }
+                    if (taskTotal != null && tasks.length < taskTotal) {
+                        collected.push({ x, jobName, warn: `görev listesinin tamamı okunamadı (${tasks.length}/${taskTotal})` });
+                    }
+                    const rows = (vmMatch ? tasks.filter((t2) => vmMatch(t2.name)) : tasks)
+                        .map((t2) => ({ name: t2.name, result: t2.result?.result && t2.result.result !== 'None' ? t2.result.result : (t2.state || null) }));
+                    if (vmMatch && !rows.length) return; // bu koşuda bu müşterinin makinesi yok
+                    const sev = (r) => (r === 'Failed' ? 0 : r === 'Warning' ? 1 : r === 'Success' ? 3 : 2);
+                    rows.sort((a, b2) => sev(a.result) - sev(b2.result) || String(a.name).localeCompare(String(b2.name), 'tr'));
+                    collected.push({ x, jobName, rows });
+                }));
+            }
+            // Paralel toplandı — yeniden eskiye kronolojik sıraya koy
+            collected.sort((a, b2) => new Date(b2.x.creationTime || 0) - new Date(a.x.creationTime || 0));
+            for (const r of collected) {
+                if (r.err) {
+                    sres.warnings.push(`"${r.jobName}" (${r.x.creationTime?.slice(0, 16) || '?'}) koşusunun ${r.err}.`);
+                    continue;
+                }
+                if (r.warn) {
+                    sres.warnings.push(`"${r.jobName}" (${r.x.creationTime?.slice(0, 16) || '?'}): ${r.warn}.`);
+                    if (!r.rows) continue;
+                }
+                if (!r.rows) continue;
+                sres.sessions.push({
+                    job: r.jobName,
+                    kind: r.x.sessionType === 'ReplicaJob' ? 'Replikasyon' : 'Backup',
+                    time: r.x.endTime || r.x.creationTime || null,
+                    result: r.x.result?.result && r.x.result.result !== 'None' ? r.x.result.result : (/work/i.test(r.x.state || '') ? 'Çalışıyor' : (r.x.state || null)),
+                    vms: r.rows,
+                });
+            }
+            if (!sres.sessions.length && !sres.warnings.length) {
+                sres.note = `Son ${nDays} günde bu müşteriyle eşleşen job koşusu bulunamadı.`;
+            }
+        } catch (err) {
+            sres.error = String(err?.message || err);
+        }
+    }
+    return out;
+}
+
 async function customerReportForServer(srv, q, days, types = 'all', vmSpec = null, folderSpec = null) {
     let vmMatch = vmMatcher(vmSpec);
     const out = { server: srv.name, jobs: [], totals: { jobs: 0, healthy: 0, warning: 0, failed: 0, other: 0, vms: 0, vmsActive: 0, vmsStale: 0, restorePoints: 0, rpBackup: 0, rpSnapshot: 0, rpReplica: 0 } };

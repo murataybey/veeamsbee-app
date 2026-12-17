@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import nodemailer from 'nodemailer';
-import { customerReport } from './monitor.js';
-import { reportToPdf } from './report-export.js';
+import { simpleJobReport } from './monitor.js';
+import { simpleReportToPdf } from './report-export.js';
 
 const MAIL_FILE = process.env.MAILREPORTS_FILE || '/web/data/mailreports.json';
 const MAILCFG_FILE = process.env.MAILCONFIG_FILE || '/web/data/mailconfig.json';
@@ -195,7 +195,7 @@ function pdfBuffer(rep) {
         pt.on('data', (c) => chunks.push(c));
         pt.on('end', () => resolve(Buffer.concat(chunks)));
         pt.on('error', reject);
-        reportToPdf(rep, pt);
+        simpleReportToPdf(rep, pt);
     });
 }
 
@@ -213,41 +213,60 @@ export async function sendReportMail(entry) {
     }
 }
 
+// Küçük HTML kaçışı — makine/job adları gövdeye ham yazılmasın
+function esc(s) {
+    return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
 async function sendReportMailCore(entry) {
     if (!mailConfigured()) {
         throw new Error('SMTP yapılandırılmamış — Ayarlar → E-posta Raporları sekmesindeki SMTP formunu doldurup kaydedin.');
     }
-    const rep = await customerReport(entry.query, entry.days || null, entry.types || 'all', entry.vms || null, entry.folder || null);
+    // Zamanlanmış rapor SADE tutulur: dönemde çalışan job koşuları,
+    // makine adı + Success/Warning/Failed. Detaylı envanter raporu web ekranında.
+    const rep = await simpleJobReport(entry.query, entry.days || 1, entry.types || 'all', entry.vms || null, entry.folder || null);
     if (rep.servers.length && rep.servers.every((s) => s.error)) {
         throw new Error('Hiçbir Veeam sunucusuna erişilemedi; rapor gönderilmedi.');
     }
     const buf = await pdfBuffer(rep);
 
-    const g = { jobs: 0, healthy: 0, warning: 0, failed: 0 };
-    let prot = null;
+    const resColor = (r) => (r === 'Success' ? '#1D9E54' : r === 'Warning' ? '#D97706' : r === 'Failed' ? '#DC2626' : '#6B7480');
+    const g = { runs: 0, success: 0, warning: 0, failed: 0 };
+    let body = '';
     for (const s of rep.servers) {
-        for (const k of Object.keys(g)) g[k] += s.totals?.[k] || 0;
-        if (s.protection?.vms?.length) prot = s.protection;
+        const parts = [];
+        if (s.error) parts.push(`<p style="color:#DC2626;margin:4px 0">${esc(s.error)}</p>`);
+        for (const w of s.warnings || []) parts.push(`<p style="color:#D97706;margin:4px 0">⚠ ${esc(w)}</p>`);
+        if (s.note) parts.push(`<p style="color:#6B7480;margin:4px 0">${esc(s.note)}</p>`);
+        for (const ses of s.sessions || []) {
+            g.runs += 1;
+            if (ses.result === 'Success') g.success += 1;
+            else if (ses.result === 'Warning') g.warning += 1;
+            else if (ses.result === 'Failed') g.failed += 1;
+            const vmRows = ses.vms.map((v) =>
+                `<tr><td style="padding:3px 10px 3px 0;border-bottom:1px solid #EEF1F3">${esc(v.name)}</td>`
+                + `<td style="padding:3px 0;border-bottom:1px solid #EEF1F3;text-align:right;font-weight:600;color:${resColor(v.result)}">${esc(v.result || '—')}</td></tr>`).join('');
+            parts.push(
+                `<div style="margin:12px 0 2px"><b>${esc(ses.job)}</b> <span style="color:#6B7480;font-size:12px">· ${esc(ses.kind)} · ${esc((ses.time || '').replace('T', ' ').slice(0, 16))}</span>`
+                + ` <span style="float:right;font-weight:700;color:${resColor(ses.result)}">${esc(ses.result || '—')}</span></div>`
+                + `<table style="width:100%;border-collapse:collapse;font-size:13px">${vmRows}</table>`);
+        }
+        if (parts.length) {
+            body += `<h3 style="margin:16px 0 4px;border-bottom:2px solid #333333;padding-bottom:3px">${esc(s.server)}</h3>` + parts.join('');
+        }
     }
-    const showB = (entry.types || 'all') !== 'replica';
-    const showR = (entry.types || 'all') !== 'backup';
-    const protHtml = prot ? `<p><b>Koruma durumu (son ${prot.days} gün):</b> ${prot.summary.total} aktif makine — `
-        + (showB ? `Yedek: <span style="color:#1D9E54">${prot.summary.backupOk} güncel</span> / <span style="color:#DC2626">${prot.summary.backupMiss} eksik</span>` : '')
-        + (showB && showR ? ' · ' : '')
-        + (showR ? `Replika: <span style="color:#1D9E54">${prot.summary.replicaOk} güncel</span> / <span style="color:#DC2626">${prot.summary.replicaMiss} eksik</span>` + (prot.summary.noReplica ? ` / ${prot.summary.noReplica} replikasız` : '') : '')
-        + '</p>' : '';
-    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222">`
-        + `<h2 style="margin:0 0 4px">${entry.query} — Yedekleme ve Replikasyon Raporu</h2>`
-        + `<p style="color:#777777;margin:0 0 14px">${trDate()} · Siaflex Sbee${entry.folder ? ' · Klasör: ' + entry.folder : ''}${entry.vms ? ' · VM filtresi: ' + entry.vms : ''}</p>`
-        + `<p><b>Özet:</b> ${g.jobs} job · <span style="color:#1D9E54">${g.healthy} başarılı</span> · `
+    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222;max-width:720px">`
+        + `<h2 style="margin:0 0 4px">${esc(entry.query)} — Son ${rep.days} Gün Job Sonuçları</h2>`
+        + `<p style="color:#777777;margin:0 0 10px">${trDate()} · Siaflex Sbee${entry.folder ? ' · Klasör: ' + esc(entry.folder) : ''}${entry.vms ? ' · VM filtresi: ' + esc(entry.vms) : ''}</p>`
+        + `<p style="margin:0 0 6px"><b>${g.runs} koşu:</b> <span style="color:#1D9E54">${g.success} başarılı</span> · `
         + `<span style="color:#D97706">${g.warning} uyarı</span> · <span style="color:#DC2626">${g.failed} başarısız</span></p>`
-        + protHtml
-        + `<p>Ayrıntılar ekteki PDF raporundadır.</p></div>`;
+        + body
+        + `<p style="color:#9AA0A6;font-size:12px;margin-top:14px">Aynı içerik ekte PDF olarak da vardır.</p></div>`;
 
     await transport().sendMail({
         from: getMailConfig().from,
         to: entry.to.join(', '),
-        subject: `${entry.query} — Yedekleme ve Replikasyon Raporu (${trDate()})`,
+        subject: `${entry.query} — Son ${rep.days} Gün Job Sonuçları (${trDate()})`,
         html,
         attachments: [{
             filename: `rapor-${entry.query.replace(/[^\w-]+/g, '-')}-${new Date().toISOString().slice(0, 10)}.pdf`,
@@ -265,7 +284,20 @@ async function sendReportMailCore(entry) {
 }
 
 export function startMailScheduler() {
+    // Uzun süren bir gönderim 10 dk'lık sonraki turla üst üste binmesin:
+    // lastSentDay ancak başarılı gönderimden sonra yazıldığından, korumasız
+    // iki tur aynı raporu iki kez gönderebilirdi
+    let busy = false;
     const tick = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+            await tickOnce();
+        } finally {
+            busy = false;
+        }
+    };
+    const tickOnce = async () => {
         if (!mailConfigured() || !entries.length) return;
         const { day, hour } = trToday();
         for (const e of entries) {
