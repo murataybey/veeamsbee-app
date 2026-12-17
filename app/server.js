@@ -493,11 +493,16 @@ function reportVms(req) {
     return String(req.query.vms || '').trim().slice(0, 300) || null;
 }
 
+// Veeam ONE tarzı kapsam: vCenter klasör adı — rapor o klasördeki VM'lerle sınırlanır
+function reportFolder(req) {
+    return String(req.query.folder || '').trim().slice(0, 200) || null;
+}
+
 app.get('/api/report/customer', async (req, res) => {
     const name = reportName(req, res);
     if (!name) return;
     try {
-        res.json(await customerReport(name, reportDays(req), reportTypes(req), reportVms(req)));
+        res.json(await customerReport(name, reportDays(req), reportTypes(req), reportVms(req), reportFolder(req)));
     } catch (err) {
         res.status(502).json({ error: String(err?.message || err) });
     }
@@ -512,7 +517,7 @@ app.get('/api/report/customer.docx', async (req, res) => {
     const name = reportName(req, res);
     if (!name) return;
     try {
-        const buf = await reportToDocx(await customerReport(name, reportDays(req), reportTypes(req), reportVms(req)));
+        const buf = await reportToDocx(await customerReport(name, reportDays(req), reportTypes(req), reportVms(req), reportFolder(req)));
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
         res.setHeader('Content-Disposition', `attachment; filename="${exportFilename(name, 'docx')}"`);
         res.send(buf);
@@ -525,7 +530,7 @@ app.get('/api/report/customer.pdf', async (req, res) => {
     const name = reportName(req, res);
     if (!name) return;
     try {
-        const rep = await customerReport(name, reportDays(req), reportTypes(req), reportVms(req));
+        const rep = await customerReport(name, reportDays(req), reportTypes(req), reportVms(req), reportFolder(req));
         res.setHeader('Content-Type', 'application/pdf');
         const mode = req.query.inline ? 'inline' : 'attachment';
         res.setHeader('Content-Disposition', `${mode}; filename="${exportFilename(name, 'pdf')}"`);

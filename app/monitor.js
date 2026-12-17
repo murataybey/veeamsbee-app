@@ -465,8 +465,30 @@ function vmMatcher(spec) {
     };
 }
 
-async function customerReportForServer(srv, q, days, types = 'all', vmSpec = null) {
-    const vmMatch = vmMatcher(vmSpec);
+// vCenter klasörü → içindeki VM adları (Veeam ONE'ın "VM folders" kapsamıyla aynı).
+// Sunucuya kayıtlı TÜM vCenter'lar taranır; görünüm VmsAndTemplates (klasör hiyerarşisi),
+// parentContainerNameFilter klasör adıyla süzer. Adlar rapor eşleştirmesiyle aynı
+// biçimde temizlenir (sondaki parantezli ek atılır, küçük harfe çevrilir).
+async function folderVmNames(srv, auth, folderName) {
+    const names = new Set();
+    const hostsRes = await restGet(srv, auth, '/api/v1/inventory/vmware/hosts?limit=100', 60000).catch(() => null);
+    const vcs = (hostsRes?.json?.data || []).filter((h) => /vcenter/i.test(h.type || ''));
+    for (const vc of vcs) {
+        for (let skip = 0, page = 0; page < 10; page++, skip += 500) {
+            const res = await restGet(srv, auth,
+                `/api/v1/inventory/vmware/hosts/${encodeURIComponent(vc.name)}?limit=500&skip=${skip}`
+                + '&hierarchyTypeFilter=VmsAndTemplates&typeFilter=VirtualMachine'
+                + `&parentContainerNameFilter=${encodeURIComponent(folderName)}`, 90000).catch(() => null);
+            const items = res?.json?.data || [];
+            for (const it of items) names.add(trLower(String(it.name || '')).replace(/ \([^)]*\)$/, ''));
+            if (items.length < 500) break;
+        }
+    }
+    return names;
+}
+
+async function customerReportForServer(srv, q, days, types = 'all', vmSpec = null, folderSpec = null) {
+    let vmMatch = vmMatcher(vmSpec);
     const out = { server: srv.name, jobs: [], totals: { jobs: 0, healthy: 0, warning: 0, failed: 0, other: 0, vms: 0, vmsActive: 0, vmsStale: 0, restorePoints: 0, rpBackup: 0, rpSnapshot: 0, rpReplica: 0 } };
     if (srv.product !== 'vbr') {
         out.error = 'Rapor şimdilik yalnızca VBR sunucularını destekliyor';
@@ -474,6 +496,17 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
     }
     try {
         const auth = await getToken(srv);
+        // vCenter klasörü kapsamı: klasördeki VM adları çekilir, eşleştirici bu ad
+        // kümesine (varsa VM desenleriyle birlikte) dönüşür — gerisi aynı akıştır
+        if (folderSpec) {
+            const fnames = await folderVmNames(srv, auth, folderSpec);
+            out.folderVmCount = fnames.size;
+            const patMatch = vmMatch;
+            vmMatch = (raw) => {
+                const name = trLower(String(raw || '')).replace(/ \([^)]*\)$/, '').replace(/[_-]rep(lica)?$/, '');
+                return fnames.has(name) || (patMatch ? patMatch(raw) : false);
+            };
+        }
         // Koruma penceresi: günlük yedek/replika sayımları için toplayıcı
         const dayWin = days ? { cutoff: Date.now() - days * 86400000, backup: {}, replica: {} } : null;
         const [statesRes, configsRes, backupsRes, replicasRes] = await Promise.all([
@@ -1022,21 +1055,24 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
 const REPORT_CACHE_MS = 10 * 60 * 1000;
 const reportCache = new Map(); // q -> { ts, promise }
 
-export function customerReport(name, days, types = 'all', vms = null) {
+export function customerReport(name, days, types = 'all', vms = null, folder = null) {
     const vmSpec = String(vms || '').trim() || null;
-    const q = trLower(name).trim() + '|' + (days || 0) + '|' + types + '|' + (vmSpec ? trLower(vmSpec) : '');
+    const folderSpec = String(folder || '').trim() || null;
+    const q = trLower(name).trim() + '|' + (days || 0) + '|' + types + '|' + (vmSpec ? trLower(vmSpec) : '')
+        + '|' + (folderSpec ? trLower(folderSpec) : '');
     const hit = reportCache.get(q);
     if (hit && Date.now() - hit.ts < REPORT_CACHE_MS) return hit.promise;
 
     const promise = (async () => {
         const servers = listServers();
         const qName = trLower(name).trim();
-        const sections = await Promise.all(servers.map((srv) => customerReportForServer(srv, qName, days, types, vmSpec)));
+        const sections = await Promise.all(servers.map((srv) => customerReportForServer(srv, qName, days, types, vmSpec, folderSpec)));
         return {
             query: name,
             days: days || null,
             types,
             vmFilter: vmSpec,
+            folder: folderSpec,
             generatedAt: new Date().toISOString(),
             servers: sections,
         };

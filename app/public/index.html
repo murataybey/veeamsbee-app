@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Siaflex Sbee Intelligence</title>
+<title>Siaflex Sbee Intelligence v2</title>
 <link rel="icon" type="image/png" href="/assets/siaflex-s.png">
 <style>
   :root {
@@ -594,7 +594,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><img src="/assets/siaflex-logo-dark.png" alt="Siaflex"></div>
+  <div class="brand"><img src="/assets/siaflex-logo-dark.png" alt="Siaflex"><span style="margin-left:8px;font-size:11px;font-weight:700;color:var(--accent);border:1px solid var(--accent);border-radius:6px;padding:1px 6px">v2</span></div>
   <div class="status">
     <div class="credit" id="credit" title="Son 24 saatte bu arayüzden sorulan sorulara göre yerel sayaçtır. Veeam kota sayacını dışarı açmadığı için CLI veya VBR konsolundan sorulan sorular bu sayıya dahil değildir.">Kredi: <b id="creditVal">–</b></div>
     <span class="dot" id="statusDot"></span><span id="statusText">bağlanıyor…</span>
@@ -638,8 +638,10 @@
         <div id="mailList"></div>
         <h2 style="margin-top:20px">Yeni Zamanlama</h2>
         <form id="mailForm" class="form-grid">
-          <div><label for="mQuery">Müşteri / folder adı</label><input type="text" id="mQuery" required></div>
-          <div><label for="mVms">VM adı filtresi (ortak job'dan ayırmak için — isteğe bağlı)</label>
+          <div><label for="mQuery">Müşteri adı (rapor başlığı ve mail konusu)</label><input type="text" id="mQuery" required></div>
+          <div><label for="mFolder">vCenter klasörü (Veeam ONE tarzı kapsam — isteğe bağlı)</label>
+            <input type="text" id="mFolder" placeholder="örn. Musteri Klasoru (boş = kullanılmaz)"></div>
+          <div><label for="mVms">VM adı filtresi (isteğe bağlı)</label>
             <input type="text" id="mVms" placeholder="örn. musteri1-* veya srv1, srv2 (boş = ada göre)"></div>
           <div><label for="mDays">Koruma penceresi</label>
             <select id="mDays">
@@ -701,6 +703,7 @@
           <input type="text" id="repName" placeholder="müşteri adı ya da job adı…" autocomplete="off">
           <div class="rep-sug" id="repSug" hidden></div>
         </div>
+        <input type="text" id="repFolder" placeholder="vCenter klasörü" title="Veeam ONE tarzı kapsam: rapor bu vCenter klasöründeki makinelerle sınırlanır (hangi job'da olduklarından bağımsız)." style="width:150px" autocomplete="off">
         <input type="text" id="repVms" placeholder="VM filtresi (örn. musteri1-*)" title="Ortak job'dan müşteri ayırmak için VM adı deseni; virgülle birden çok desen, * joker. Boşsa ada göre eşleşir." style="width:180px" autocomplete="off">
         <select id="repDays" title="Koruma penceresi: makineler bu süre içinde yedeklenmiş mi?">
           <option value="">Dönemsiz</option>
@@ -1452,7 +1455,8 @@
     try {
       const days = document.getElementById('repDays').value;
       const vms = document.getElementById('repVms').value.trim();
-      const resp = await fetch('/api/report/customer?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '') + (vms ? '&vms=' + encodeURIComponent(vms) : ''));
+      const folder = document.getElementById('repFolder').value.trim();
+      const resp = await fetch('/api/report/customer?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '') + (vms ? '&vms=' + encodeURIComponent(vms) : '') + (folder ? '&folder=' + encodeURIComponent(folder) : ''));
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || resp.status);
       renderReport(data);
@@ -1468,7 +1472,8 @@
     if (name.length < 2) { repName.focus(); return; }
     const days = document.getElementById('repDays').value;
     const vms = document.getElementById('repVms').value.trim();
-    window.location.href = '/api/report/customer.' + ext + '?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '') + (vms ? '&vms=' + encodeURIComponent(vms) : '');
+    const folder = document.getElementById('repFolder').value.trim();
+    window.location.href = '/api/report/customer.' + ext + '?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '') + (vms ? '&vms=' + encodeURIComponent(vms) : '') + (folder ? '&folder=' + encodeURIComponent(folder) : '');
   }
   document.getElementById('repDocx').addEventListener('click', () => downloadReport('docx'));
   document.getElementById('repPdf').addEventListener('click', () => downloadReport('pdf'));
@@ -1671,10 +1676,10 @@
         const t = el('div');
         const typeLbl = e.types === 'backup' ? 'Yalnız Backup' : e.types === 'replica' ? 'Yalnız Replika' : 'Backup + Replika';
         t.innerHTML = '<b>' + e.query + '</b> — ' + typeLbl + ' · son ' + e.days + ' gün · her gün ' + String(e.hour).padStart(2, '0') + ':00';
-        if (e.vms) {
+        if (e.folder || e.vms) {
           const vf = el('span');
           vf.style.cssText = 'font-size:12px;color:var(--muted)';
-          vf.textContent = ' · VM: ' + e.vms;
+          vf.textContent = (e.folder ? ' · Klasör: ' + e.folder : '') + (e.vms ? ' · VM: ' + e.vms : '');
           t.appendChild(vf);
         }
         const sub = el('div');
@@ -1723,6 +1728,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: document.getElementById('mQuery').value,
+          folder: document.getElementById('mFolder').value,
           vms: document.getElementById('mVms').value,
           days: Number(document.getElementById('mDays').value),
           hour: Number(mHourSel.value),

@@ -132,7 +132,7 @@ export function listMailReports() {
     return entries;
 }
 
-export function addMailReport({ query, days, to, hour, types, vms }) {
+export function addMailReport({ query, days, to, hour, types, vms, folder }) {
     const entry = {
         id: 'mr-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
         query: String(query).trim(),
@@ -142,6 +142,8 @@ export function addMailReport({ query, days, to, hour, types, vms }) {
         types: ['backup', 'replica'].includes(types) ? types : 'all',
         // Ortak job'ı paylaşan müşteriler makine adı deseniyle ayrılır (örn. "musteri1-*, depo")
         vms: String(vms || '').trim().slice(0, 300) || null,
+        // Veeam ONE tarzı kapsam: vCenter klasör adı (örn. folder başına bir müşteri)
+        folder: String(folder || '').trim().slice(0, 200) || null,
         enabled: true,
         lastSentDay: null,
         lastResult: null,
@@ -200,7 +202,7 @@ async function sendReportMailCore(entry) {
     if (!mailConfigured()) {
         throw new Error('SMTP yapılandırılmamış — Ayarlar → E-posta Raporları sekmesindeki SMTP formunu doldurup kaydedin.');
     }
-    const rep = await customerReport(entry.query, entry.days || null, entry.types || 'all', entry.vms || null);
+    const rep = await customerReport(entry.query, entry.days || null, entry.types || 'all', entry.vms || null, entry.folder || null);
     if (rep.servers.length && rep.servers.every((s) => s.error)) {
         throw new Error('Hiçbir Veeam sunucusuna erişilemedi; rapor gönderilmedi.');
     }
@@ -221,7 +223,7 @@ async function sendReportMailCore(entry) {
         + '</p>' : '';
     const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222">`
         + `<h2 style="margin:0 0 4px">${entry.query} — Yedekleme ve Replikasyon Raporu</h2>`
-        + `<p style="color:#777777;margin:0 0 14px">${trDate()} · Siaflex Sbee${entry.vms ? ' · VM filtresi: ' + entry.vms : ''}</p>`
+        + `<p style="color:#777777;margin:0 0 14px">${trDate()} · Siaflex Sbee${entry.folder ? ' · Klasör: ' + entry.folder : ''}${entry.vms ? ' · VM filtresi: ' + entry.vms : ''}</p>`
         + `<p><b>Özet:</b> ${g.jobs} job · <span style="color:#1D9E54">${g.healthy} başarılı</span> · `
         + `<span style="color:#D97706">${g.warning} uyarı</span> · <span style="color:#DC2626">${g.failed} başarısız</span></p>`
         + protHtml

@@ -61,10 +61,13 @@ function reportParams(rep) {
     const kinds = rep.types === 'backup' ? 'Backup' : rep.types === 'replica' ? 'Replikasyon' : 'Backup, Replikasyon';
     const rows = [
         ['Müşteri', rep.query],
-        ['Kapsam', rep.vmFilter
-            ? 'Adı desene uyan makineler (hangi job\'da olduklarından bağımsız)'
-            : 'Job adı ve vSphere resource pool / folder eşleşmesi'],
+        ['Kapsam', rep.folder
+            ? 'vCenter klasöründeki makineler (hangi job\'da olduklarından bağımsız)'
+            : rep.vmFilter
+                ? 'Adı desene uyan makineler (hangi job\'da olduklarından bağımsız)'
+                : 'Job adı ve vSphere resource pool / folder eşleşmesi'],
     ];
+    if (rep.folder) rows.push(['vCenter klasörü', rep.folder]);
     if (rep.vmFilter) rows.push(['VM filtresi', rep.vmFilter]);
     rows.push(
         ['Sunucular', rep.servers.map((s) => s.server).join(', ') || '—'],
