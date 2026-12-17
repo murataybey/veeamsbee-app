@@ -487,6 +487,39 @@ async function folderVmNames(srv, auth, folderName) {
     return names;
 }
 
+// Tüm sunuculardaki vCenter klasörlerinin birleşik listesi (arayüzdeki otomatik
+// tamamlama için). Klasörler seyrek değiştiğinden 10 dk önbelleklenir.
+let folderListCache = { ts: 0, names: [] };
+export async function listVmFolders() {
+    if (Date.now() - folderListCache.ts < 10 * 60 * 1000) return folderListCache.names;
+    const names = new Set();
+    for (const srv of listServers()) {
+        if (srv.product !== 'vbr') continue;
+        try {
+            const auth = await getToken(srv);
+            const hostsRes = await restGet(srv, auth, '/api/v1/inventory/vmware/hosts?limit=100', 30000);
+            const vcs = (hostsRes.json?.data || []).filter((h) => /vcenter/i.test(h.type || ''));
+            for (const vc of vcs) {
+                for (let skip = 0, page = 0; page < 4; page++, skip += 500) {
+                    const res = await restGet(srv, auth,
+                        `/api/v1/inventory/vmware/hosts/${encodeURIComponent(vc.name)}?limit=500&skip=${skip}`
+                        + '&hierarchyTypeFilter=VmsAndTemplates&typeFilter=Folder', 60000).catch(() => null);
+                    const items = res?.json?.data || [];
+                    for (const it of items) {
+                        const n = String(it.name || '').trim();
+                        // Sistem klasörlerini listeleme
+                        if (n && !/^(vCLS|Template|Templates|Discovered virtual machine)$/i.test(n)) names.add(n);
+                    }
+                    if (items.length < 500) break;
+                }
+            }
+        } catch { /* ulaşılamayan sunucu klasörsüz geçilir */ }
+    }
+    const list = [...names].sort((a, b) => a.localeCompare(b, 'tr'));
+    if (list.length) folderListCache = { ts: Date.now(), names: list };
+    return list;
+}
+
 async function customerReportForServer(srv, q, days, types = 'all', vmSpec = null, folderSpec = null) {
     let vmMatch = vmMatcher(vmSpec);
     const out = { server: srv.name, jobs: [], totals: { jobs: 0, healthy: 0, warning: 0, failed: 0, other: 0, vms: 0, vmsActive: 0, vmsStale: 0, restorePoints: 0, rpBackup: 0, rpSnapshot: 0, rpReplica: 0 } };

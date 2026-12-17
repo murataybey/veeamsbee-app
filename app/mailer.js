@@ -155,6 +155,15 @@ export function addMailReport({ query, days, to, hour, types, vms, folder }) {
     return entry;
 }
 
+// Zamanlamayı silmeden durdur/sürdür (Veeam ONE'daki Enable/Disable karşılığı)
+export function setMailReportEnabled(id, enabled) {
+    const e = entries.find((x) => x.id === id);
+    if (!e) return false;
+    e.enabled = enabled !== false;
+    persist();
+    return true;
+}
+
 export function deleteMailReport(id) {
     const i = entries.findIndex((e) => e.id === id);
     if (i === -1) return false;

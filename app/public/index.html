@@ -512,6 +512,17 @@
   .rep-sug-item { padding: 8px 12px; font-size: 13px; cursor: pointer; color: var(--text); }
   .rep-sug-item:hover, .rep-sug-item.act { background: var(--panel); color: var(--accent); }
   .rep-sug-item b { color: var(--accent); }
+  /* Zamanlanmış raporlar — Veeam ONE Scheduling tarzı liste */
+  .sched-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  .sched-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 12px; white-space: nowrap; }
+  .sched-table td { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  .sched-table tr:hover td { background: var(--panel-2); }
+  .sched-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .sched-actions { display: flex; gap: 6px; justify-content: flex-end; white-space: nowrap; }
+  .sched-actions .btn { padding: 4px 9px; font-size: 12px; }
+  .sched-scope { color: var(--muted); font-size: 12px; }
+  .sched-empty { color: var(--muted); padding: 24px 0; text-align: center; }
+  .fld-wrap { position: relative; }
   .rep-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
   .rep-pill {
     background: var(--panel-2); border: 1px solid var(--border); border-radius: 999px;
@@ -599,6 +610,7 @@
     <div class="credit" id="credit" title="Son 24 saatte bu arayüzden sorulan sorulara göre yerel sayaçtır. Veeam kota sayacını dışarı açmadığı için CLI veya VBR konsolundan sorulan sorular bu sayıya dahil değildir.">Kredi: <b id="creditVal">–</b></div>
     <span class="dot" id="statusDot"></span><span id="statusText">bağlanıyor…</span>
     <button class="iconbtn" id="reportBtn" title="Müşteri Raporu">📊</button>
+    <button class="iconbtn" id="schedBtn" title="Zamanlanmış Raporlar">📅</button>
     <button class="iconbtn" id="settingsBtn" title="Ayarlar">⚙</button>
   </div>
 </header>
@@ -634,37 +646,8 @@
         </form>
         <div class="form-msg" id="smtpMsg"></div>
         <h2 style="margin-top:20px">Zamanlanmış Raporlar</h2>
-        <div id="mailStatus" class="form-msg"></div>
-        <div id="mailList"></div>
-        <h2 style="margin-top:20px">Yeni Zamanlama</h2>
-        <form id="mailForm" class="form-grid">
-          <div><label for="mQuery">Müşteri adı (rapor başlığı ve mail konusu)</label><input type="text" id="mQuery" required></div>
-          <div><label for="mFolder">vCenter klasörü (Veeam ONE tarzı kapsam — isteğe bağlı)</label>
-            <input type="text" id="mFolder" placeholder="örn. Musteri Klasoru (boş = kullanılmaz)"></div>
-          <div><label for="mVms">VM adı filtresi (isteğe bağlı)</label>
-            <input type="text" id="mVms" placeholder="örn. musteri1-* veya srv1, srv2 (boş = ada göre)"></div>
-          <div><label for="mDays">Koruma penceresi</label>
-            <select id="mDays">
-              <option value="1">Son 1 gün</option>
-              <option value="3">Son 3 gün</option>
-              <option value="7" selected>Son 7 gün</option>
-              <option value="30">Son 30 gün</option>
-            </select>
-          </div>
-          <div><label for="mTypes">Kapsam</label>
-            <select id="mTypes">
-              <option value="all" selected>Backup + Replika</option>
-              <option value="backup">Yalnız Backup</option>
-              <option value="replica">Yalnız Replika</option>
-            </select>
-          </div>
-          <div><label for="mHour">Gönderim saati</label>
-            <select id="mHour"></select>
-          </div>
-          <div><label for="mTo">Alıcılar (virgülle ayırın)</label><input type="text" id="mTo" placeholder="ornek@musteri.com, yedek@musteri.com" required></div>
-          <div><button type="submit" class="btn primary">Zamanlama Ekle</button></div>
-        </form>
-        <div class="form-msg" id="mailMsg"></div>
+        <p style="font-size:13px;color:var(--muted)">Zamanlamalar artık kendi ekranında yönetiliyor (üst çubuktaki 📅).</p>
+        <button type="button" class="btn" id="openSchedFromSettings">📅 Zamanlamaları Aç</button>
       </section>
       <section id="tabAdd" hidden>
         <h2>Sunucu Ekle</h2>
@@ -703,7 +686,7 @@
           <input type="text" id="repName" placeholder="müşteri adı ya da job adı…" autocomplete="off">
           <div class="rep-sug" id="repSug" hidden></div>
         </div>
-        <input type="text" id="repFolder" placeholder="vCenter klasörü" title="Veeam ONE tarzı kapsam: rapor bu vCenter klasöründeki makinelerle sınırlanır (hangi job'da olduklarından bağımsız)." style="width:150px" autocomplete="off">
+        <div class="fld-wrap" style="width:170px"><input type="text" id="repFolder" placeholder="vCenter klasörü" title="Veeam ONE tarzı kapsam: rapor bu vCenter klasöründeki makinelerle sınırlanır (hangi job'da olduklarından bağımsız). Yazmaya başlayınca klasör listesi açılır." autocomplete="off"></div>
         <input type="text" id="repVms" placeholder="VM filtresi (örn. musteri1-*)" title="Ortak job'dan müşteri ayırmak için VM adı deseni; virgülle birden çok desen, * joker. Boşsa ada göre eşleşir." style="width:180px" autocomplete="off">
         <select id="repDays" title="Koruma penceresi: makineler bu süre içinde yedeklenmiş mi?">
           <option value="">Dönemsiz</option>
@@ -717,6 +700,55 @@
         <button class="btn" id="repPdf" title="PDF olarak indir">📕 PDF</button>
       </div>
       <div id="repOut"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="schedModal" hidden>
+  <div class="modal">
+    <div class="modal-side">
+      <div class="modal-title">Zamanlanmış Raporlar</div>
+      <div class="rep-hint">Veeam ONE'daki rapor zamanlamanın karşılığı:<br><br>1. Kapsamı seçin — vCenter klasörü önerilir (yazmaya başlayın, liste açılır)<br>2. Dönemi, türü ve saati belirleyin<br>3. Alıcıları girin<br><br>Rapor her gün seçilen saatte PDF ekiyle gönderilir. ▶ ile istediğiniz an elle gönderebilirsiniz.</div>
+      <div id="schedSmtpState" style="margin-top:14px;font-size:12px;color:var(--muted)"></div>
+    </div>
+    <div class="modal-main">
+      <button class="modal-close" id="schedClose" title="Kapat">✕</button>
+      <h2 style="display:flex;align-items:center;justify-content:space-between">Zamanlamalar <button class="btn primary" id="schedNew" type="button" style="font-size:13px">+ Yeni Zamanlama</button></h2>
+      <div id="schedList"></div>
+      <div id="schedFormWrap" hidden>
+        <h2 id="schedFormTitle" style="margin-top:22px">Yeni Zamanlama</h2>
+        <form id="schedForm" class="form-grid">
+          <div><label for="cQuery">Müşteri adı (rapor başlığı ve mail konusu)</label><input type="text" id="cQuery" required></div>
+          <div class="fld-wrap"><label for="cFolder">vCenter klasörü (önerilen kapsam — yazınca liste açılır)</label>
+            <input type="text" id="cFolder" placeholder="örn. müşteri klasörü" autocomplete="off"></div>
+          <div><label for="cVms">VM adı filtresi (isteğe bağlı, * joker)</label>
+            <input type="text" id="cVms" placeholder="örn. musteri1-* (boş bırakılabilir)"></div>
+          <div><label for="cDays">Dönem (koruma penceresi)</label>
+            <select id="cDays">
+              <option value="1">Son 1 gün</option>
+              <option value="3">Son 3 gün</option>
+              <option value="7" selected>Son 7 gün</option>
+              <option value="30">Son 30 gün</option>
+            </select>
+          </div>
+          <div><label for="cTypes">Job türleri</label>
+            <select id="cTypes">
+              <option value="all" selected>Backup + Replikasyon</option>
+              <option value="backup">Yalnız Backup</option>
+              <option value="replica">Yalnız Replikasyon</option>
+            </select>
+          </div>
+          <div><label for="cHour">Gönderim saati (her gün)</label>
+            <select id="cHour"></select>
+          </div>
+          <div><label for="cTo">Alıcılar (virgül ya da noktalı virgülle)</label><input type="text" id="cTo" placeholder="rapor@musteri.com, yedek@musteri.com" required></div>
+          <div style="display:flex;gap:8px">
+            <button type="submit" class="btn primary">Kaydet</button>
+            <button type="button" class="btn" id="schedCancel">Vazgeç</button>
+          </div>
+        </form>
+        <div class="form-msg" id="schedMsg"></div>
+      </div>
     </div>
   </div>
 </div>
@@ -1249,7 +1281,7 @@
     document.getElementById('tabAdd').hidden = tabId !== 'tabAdd';
     document.getElementById('tabMail').hidden = tabId !== 'tabMail';
     if (tabId === 'tabServers') renderServers();
-    if (tabId === 'tabMail') { loadSmtpConfig(); renderMailReports(); }
+    if (tabId === 'tabMail') loadSmtpConfig();
   }
 
   function openSettings() {
@@ -1566,13 +1598,13 @@
   });
 
   // --- Zamanlanmış e-posta raporları ---
-  const mHourSel = document.getElementById('mHour');
+  const cHourSel = document.getElementById('cHour');
   for (let h = 0; h < 24; h++) {
     const o = document.createElement('option');
     o.value = h;
     o.textContent = String(h).padStart(2, '0') + ':00';
     if (h === 8) o.selected = true;
-    mHourSel.appendChild(o);
+    cHourSel.appendChild(o);
   }
 
   async function loadSmtpConfig() {
@@ -1615,7 +1647,6 @@
       const d = await saveSmtp();
       msg.textContent = d.configured ? 'Kaydedildi — gönderime hazır ✓' : 'Kaydedildi (sunucu ve gönderen adres olmadan gönderim yapılamaz)';
       msg.style.color = d.configured ? 'var(--accent)' : 'var(--amber)';
-      renderMailReports();
     } catch (err) {
       msg.textContent = 'Kaydedilemedi: ' + err.message;
       msg.style.color = 'var(--red)';
@@ -1643,7 +1674,6 @@
         ? `✓ Bağlantı doğrulandı, test maili gönderildi → ${d.to} — gelen kutusunu (ve spam klasörünü) kontrol edin.`
         : '✓ Bağlantı doğrulandı. Test maili de göndermek için üstteki "Test alıcısı" alanına bir adres yazın.';
       msg.style.color = 'var(--accent)';
-      renderMailReports();
     } catch (err) {
       msg.textContent = '✗ ' + err.message;
       msg.style.color = 'var(--red)';
@@ -1652,99 +1682,204 @@
     }
   });
 
-  async function renderMailReports() {
-    const list = document.getElementById('mailList');
-    const status = document.getElementById('mailStatus');
-    list.textContent = 'Yükleniyor…';
+  // --- Zamanlamalar ekranı (Veeam ONE Scheduling tarzı) ---
+  const schedModal = document.getElementById('schedModal');
+
+  async function renderSchedules() {
+    const list = document.getElementById('schedList');
+    const state = document.getElementById('schedSmtpState');
+    list.innerHTML = '<div class="sched-empty">Yükleniyor…</div>';
     try {
       const r = await fetch('/api/mailreports');
       const d = await r.json();
-      status.textContent = d.configured
-        ? '✓ SMTP yapılandırılmış — zamanlamalar aktif.'
-        : '⚠ SMTP yapılandırılmamış: yukarıdaki formu doldurup kaydedin. Zamanlamalar kaydedilir ama gönderim yapılamaz.';
-      status.style.color = d.configured ? 'var(--accent)' : 'var(--amber)';
-      list.textContent = '';
+      state.innerHTML = d.configured
+        ? '<span style="color:var(--accent)">✓ SMTP yapılandırılmış</span> — gönderime hazır.'
+        : '<span style="color:var(--amber)">⚠ SMTP yapılandırılmamış</span> — Ayarlar → E-posta Raporları formunu doldurun; zamanlamalar kaydedilir ama gönderilemez.';
       if (!d.entries.length) {
-        list.textContent = 'Kayıtlı zamanlama yok.';
+        list.innerHTML = '<div class="sched-empty">Henüz zamanlama yok — "+ Yeni Zamanlama" ile ekleyin.</div>';
         return;
       }
+      const tbl = el('table', 'sched-table');
+      tbl.innerHTML = '<thead><tr><th>Durum</th><th>Müşteri</th><th>Kapsam</th><th>Dönem</th><th>Zamanlama</th><th>Alıcılar</th><th>Son gönderim</th><th></th></tr></thead>';
+      const tb = el('tbody');
       for (const e of d.entries) {
-        const row = el('div', 'server-row');
-        row.style.cssText = 'display:flex;align-items:center;gap:10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px';
-        const info = el('div');
-        info.style.flex = '1';
-        const t = el('div');
-        const typeLbl = e.types === 'backup' ? 'Yalnız Backup' : e.types === 'replica' ? 'Yalnız Replika' : 'Backup + Replika';
-        t.innerHTML = '<b>' + e.query + '</b> — ' + typeLbl + ' · son ' + e.days + ' gün · her gün ' + String(e.hour).padStart(2, '0') + ':00';
-        if (e.folder || e.vms) {
-          const vf = el('span');
-          vf.style.cssText = 'font-size:12px;color:var(--muted)';
-          vf.textContent = (e.folder ? ' · Klasör: ' + e.folder : '') + (e.vms ? ' · VM: ' + e.vms : '');
-          t.appendChild(vf);
-        }
-        const sub = el('div');
-        sub.style.cssText = 'font-size:12px;color:var(--muted)';
-        sub.textContent = e.to.join(', ') + (e.lastResult ? ' · ' + e.lastResult : ' · henüz gönderilmedi');
-        info.append(t, sub);
-        const test = el('button', 'btn');
-        test.textContent = 'Şimdi Gönder';
-        test.onclick = async () => {
-          test.textContent = 'Gönderiliyor…';
-          test.disabled = true;
+        const tr = el('tr');
+        const okSend = (e.lastResult || '').startsWith('Gönderildi');
+        const errSend = (e.lastResult || '').startsWith('Hata');
+        const dotColor = e.enabled === false ? 'var(--muted)' : errSend ? 'var(--red)' : okSend ? 'var(--accent)' : 'var(--amber)';
+        const stText = e.enabled === false ? 'Durduruldu' : errSend ? 'Hata' : okSend ? 'Başarılı' : 'Bekliyor';
+        const tdSt = el('td');
+        tdSt.innerHTML = '<span class="sched-dot" style="background:' + dotColor + '"></span>' + stText;
+        tr.appendChild(tdSt);
+        const tdQ = el('td');
+        tdQ.innerHTML = '<b></b>';
+        tdQ.firstChild.textContent = e.query;
+        tr.appendChild(tdQ);
+        const typeLbl = e.types === 'backup' ? 'Yalnız Backup' : e.types === 'replica' ? 'Yalnız Replikasyon' : 'Backup + Replikasyon';
+        const tdSc = el('td', undefined, e.folder ? '📁 ' + e.folder : e.vms ? 'VM: ' + e.vms : 'ada göre eşleşme');
+        tdSc.appendChild(el('div', 'sched-scope', typeLbl + (e.folder && e.vms ? ' · VM: ' + e.vms : '')));
+        tr.appendChild(tdSc);
+        tr.appendChild(el('td', undefined, 'son ' + e.days + ' gün'));
+        tr.appendChild(el('td', undefined, 'her gün ' + String(e.hour).padStart(2, '0') + ':00'));
+        const tdTo = el('td', undefined, e.to.join(', '));
+        tdTo.style.cssText = 'max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+        tdTo.title = e.to.join(', ');
+        tr.appendChild(tdTo);
+        const tdLast = el('td');
+        if (okSend) tdLast.textContent = repTime(e.lastResult.slice('Gönderildi: '.length));
+        else if (errSend) {
+          tdLast.textContent = e.lastResult.slice(0, 60) + (e.lastResult.length > 60 ? '…' : '');
+          tdLast.title = e.lastResult;
+          tdLast.style.color = 'var(--red)';
+        } else tdLast.textContent = '—';
+        tr.appendChild(tdLast);
+        const tdAct = el('td');
+        const act = el('div', 'sched-actions');
+        const bSend = el('button', 'btn', 'Gönder');
+        bSend.title = 'Raporu şimdi üret ve gönder (birkaç dakika sürebilir)';
+        bSend.onclick = async () => {
+          bSend.textContent = '…';
+          bSend.disabled = true;
           try {
             const rr = await fetch('/api/mailreports/' + e.id + '/test', { method: 'POST' });
             const dd = await rr.json();
             if (!rr.ok) throw new Error(dd.error);
-            test.textContent = 'Gönderildi ✓';
           } catch (err) {
             alert('Gönderilemedi: ' + err.message);
-            test.textContent = 'Şimdi Gönder';
-            test.disabled = false;
           }
+          renderSchedules();
         };
-        const del = el('button', 'btn');
-        del.textContent = '✕';
-        del.style.color = 'var(--red)';
-        del.onclick = async () => {
+        const bEdit = el('button', 'btn', '✎');
+        bEdit.title = 'Düzenle';
+        bEdit.onclick = () => openSchedForm(e);
+        const bTgl = el('button', 'btn', e.enabled === false ? 'Sürdür' : 'Durdur');
+        bTgl.title = e.enabled === false ? 'Zamanlamayı yeniden etkinleştir' : 'Otomatik gönderimi durdur (kayıt silinmez)';
+        bTgl.onclick = async () => {
+          await fetch('/api/mailreports/' + e.id + '/enable', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: e.enabled === false }),
+          });
+          renderSchedules();
+        };
+        const bDel = el('button', 'btn', '✕');
+        bDel.style.color = 'var(--red)';
+        bDel.title = 'Sil';
+        bDel.onclick = async () => {
           if (!confirm('"' + e.query + '" zamanlaması silinsin mi?')) return;
           await fetch('/api/mailreports/' + e.id, { method: 'DELETE' });
-          renderMailReports();
+          renderSchedules();
         };
-        row.append(info, test, del);
-        list.appendChild(row);
+        act.append(bSend, bEdit, bTgl, bDel);
+        tdAct.appendChild(act);
+        tr.appendChild(tdAct);
+        tb.appendChild(tr);
       }
+      tbl.appendChild(tb);
+      list.replaceChildren(tbl);
     } catch (err) {
-      list.textContent = 'Liste alınamadı: ' + err.message;
+      list.innerHTML = '<div class="sched-empty">Liste alınamadı: ' + err.message + '</div>';
     }
   }
 
-  document.getElementById('mailForm').addEventListener('submit', async (ev) => {
+  function openSched() {
+    schedModal.hidden = false;
+    closeSchedForm();
+    renderSchedules();
+  }
+  document.getElementById('schedBtn').addEventListener('click', openSched);
+  document.getElementById('openSchedFromSettings').addEventListener('click', () => { settingsModal.hidden = true; openSched(); });
+  document.getElementById('schedClose').addEventListener('click', () => { schedModal.hidden = true; });
+  schedModal.addEventListener('click', (e) => { if (e.target === schedModal) schedModal.hidden = true; });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !schedModal.hidden) schedModal.hidden = true; });
+
+  let schedEditId = null;
+  function openSchedForm(e) {
+    schedEditId = e ? e.id : null;
+    document.getElementById('schedFormTitle').textContent = e ? 'Zamanlamayı Düzenle — ' + e.query : 'Yeni Zamanlama';
+    document.getElementById('cQuery').value = e ? e.query : '';
+    document.getElementById('cFolder').value = (e && e.folder) || '';
+    document.getElementById('cVms').value = (e && e.vms) || '';
+    document.getElementById('cDays').value = String(e ? e.days : 7);
+    document.getElementById('cTypes').value = e ? e.types : 'all';
+    document.getElementById('cHour').value = String(e ? e.hour : 8);
+    document.getElementById('cTo').value = e ? e.to.join(', ') : '';
+    document.getElementById('schedMsg').textContent = '';
+    document.getElementById('schedFormWrap').hidden = false;
+    document.getElementById('cQuery').focus();
+  }
+  function closeSchedForm() {
+    document.getElementById('schedFormWrap').hidden = true;
+    schedEditId = null;
+  }
+  document.getElementById('schedNew').addEventListener('click', () => openSchedForm(null));
+  document.getElementById('schedCancel').addEventListener('click', closeSchedForm);
+
+  document.getElementById('schedForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const msg = document.getElementById('mailMsg');
+    const msg = document.getElementById('schedMsg');
     msg.textContent = '';
     try {
       const r = await fetch('/api/mailreports', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          query: document.getElementById('mQuery').value,
-          folder: document.getElementById('mFolder').value,
-          vms: document.getElementById('mVms').value,
-          days: Number(document.getElementById('mDays').value),
-          hour: Number(mHourSel.value),
-          types: document.getElementById('mTypes').value,
-          to: document.getElementById('mTo').value,
+          query: document.getElementById('cQuery').value,
+          folder: document.getElementById('cFolder').value,
+          vms: document.getElementById('cVms').value,
+          days: Number(document.getElementById('cDays').value),
+          hour: Number(cHourSel.value),
+          types: document.getElementById('cTypes').value,
+          to: document.getElementById('cTo').value,
         }),
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error);
-      document.getElementById('mailForm').reset();
-      msg.textContent = 'Zamanlama eklendi.';
-      renderMailReports();
+      // Düzenleme: yeni kayıt başarıyla eklendiyse eskisi kaldırılır
+      if (schedEditId) await fetch('/api/mailreports/' + schedEditId, { method: 'DELETE' });
+      closeSchedForm();
+      renderSchedules();
     } catch (err) {
-      msg.textContent = 'Eklenemedi: ' + err.message;
+      msg.textContent = 'Kaydedilemedi: ' + err.message;
+      msg.style.color = 'var(--red)';
     }
   });
+
+  // --- vCenter klasörü otomatik tamamlama ---
+  let folderCache = null;
+  async function getFolders() {
+    if (folderCache) return folderCache;
+    try {
+      const r = await fetch('/api/folders');
+      folderCache = (await r.json()).folders || [];
+    } catch { folderCache = []; }
+    return folderCache;
+  }
+  function attachFolderSug(input) {
+    const wrap = input.parentElement;
+    wrap.classList.add('fld-wrap');
+    const dd = el('div', 'rep-sug');
+    dd.hidden = true;
+    wrap.appendChild(dd);
+    const show = async () => {
+      const all = await getFolders();
+      const q = input.value.trim().toLocaleLowerCase('tr');
+      const hits = all.filter((f) => f.toLocaleLowerCase('tr').includes(q)).slice(0, 14);
+      dd.replaceChildren();
+      if (!hits.length) { dd.hidden = true; return; }
+      for (const f of hits) {
+        const it = el('div', 'rep-sug-item', f);
+        it.addEventListener('mousedown', (e2) => { e2.preventDefault(); input.value = f; dd.hidden = true; });
+        dd.appendChild(it);
+      }
+      dd.hidden = false;
+    };
+    input.addEventListener('focus', show);
+    input.addEventListener('input', show);
+    input.addEventListener('blur', () => setTimeout(() => { dd.hidden = true; }, 120));
+  }
+  attachFolderSug(document.getElementById('cFolder'));
+  attachFolderSug(document.getElementById('repFolder'));
 
   async function renderServers() {
     serverList.textContent = 'Yükleniyor…';

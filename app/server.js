@@ -5,9 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { startMonitor, forcePoll, getStatus, getEvents, summaryForDigest, customerReport, suggestNames } from './monitor.js';
+import { startMonitor, forcePoll, getStatus, getEvents, summaryForDigest, customerReport, suggestNames, listVmFolders } from './monitor.js';
 import { reportToDocx, reportToPdf } from './report-export.js';
-import { mailConfigured, listMailReports, addMailReport, deleteMailReport, sendReportMail, startMailScheduler, getMailConfig, setMailConfig, testSmtp } from './mailer.js';
+import { mailConfigured, listMailReports, addMailReport, deleteMailReport, setMailReportEnabled, sendReportMail, startMailScheduler, getMailConfig, setMailConfig, testSmtp } from './mailer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -575,6 +575,22 @@ app.post('/api/mailreports', (req, res) => {
     } catch (err) {
         res.status(400).json({ error: String(err?.message || err) });
     }
+});
+
+// vCenter klasörleri — zamanlama/rapor ekranındaki otomatik tamamlama
+app.get('/api/folders', async (_req, res) => {
+    try {
+        res.json({ folders: await listVmFolders() });
+    } catch (err) {
+        res.status(502).json({ error: String(err?.message || err) });
+    }
+});
+
+app.post('/api/mailreports/:id/enable', (req, res) => {
+    if (!setMailReportEnabled(req.params.id, req.body?.enabled !== false)) {
+        return res.status(404).json({ error: 'Kayıt bulunamadı.' });
+    }
+    res.json({ ok: true });
 });
 
 app.delete('/api/mailreports/:id', (req, res) => {
