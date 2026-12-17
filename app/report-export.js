@@ -371,9 +371,10 @@ function findFont(bold) {
     return null;
 }
 
-// Zamanlanmış raporların SADE PDF'i: tek tablo — makine adı + dönemdeki en
-// güncel Backup/Replikasyon sonucu. Job adları, sunucu bölümleri ve sunucu
-// hataları müşteri çıktısına girmez (hatalar gönderen tarafta değerlendirilir).
+// Zamanlanmış raporların SADE PDF'i: tür başına GÜN×MAKİNE pivot tablosu —
+// satır makine adı, sütun tarih, hücre o günün en güncel sonucu (+saat) ya da
+// 'Çalışıyor'. Job adları, sunucu bölümleri ve sunucu hataları müşteri
+// çıktısına girmez (hatalar gönderen tarafta değerlendirilir).
 // Detaylı envanter PDF'i (reportToPdf) manuel rapor ekranında kullanılmaya devam eder.
 export function simpleReportToPdf(rep, stream) {
     const doc = new PDFDocument({ margin: 46, size: 'A4', bufferPages: true });
@@ -384,9 +385,12 @@ export function simpleReportToPdf(rep, stream) {
     const R = doc.page.width - doc.page.margins.right;
     const W = R - L;
     const hx = (c) => '#' + c;
-    const resColor = (r) => (r === 'Success' ? COLOR.ok : r === 'Warning' ? COLOR.warn : r === 'Failed' ? COLOR.fail : COLOR.gray);
+    const resColor = (r) => (r === 'Success' ? COLOR.ok : r === 'Warning' ? COLOR.warn : r === 'Failed' ? COLOR.fail : r === 'Çalışıyor' ? '2563EB' : COLOR.gray);
     const showB = (rep.types || 'all') !== 'replica';
     const showR = (rep.types || 'all') !== 'backup';
+    const fmtDay = (d) => `${d.slice(8, 10)}.${d.slice(5, 7)}`;
+    const fmtHm = (iso) => String(iso || '').slice(11, 16);
+    const bottomLimit = () => doc.page.height - doc.page.margins.bottom;
 
     const lf = logoFile();
     if (lf) {
@@ -399,19 +403,14 @@ export function simpleReportToPdf(rep, stream) {
     doc.font(F).fontSize(8.5).fillColor(hx(COLOR.gray)).text(sub, L, doc.y + 3, { width: W - 145 });
     doc.moveDown(1.2);
 
-    // Özet satırı
-    const sumBits = [];
-    if (showB && rep.summary?.backup?.total) {
-        const b = rep.summary.backup;
-        sumBits.push(`Backup: ${b.total} makine (${b.ok} Success${b.warn ? ` / ${b.warn} Warning` : ''}${b.fail ? ` / ${b.fail} Failed` : ''})`);
+    if (rep.running) {
+        doc.font(F).fontSize(9).fillColor('#2563EB')
+            .text('Yedekleme görevi şu an çalışıyor — bitmemiş makineler "Çalışıyor" olarak işaretlidir.', L, doc.y, { width: W });
+        doc.moveDown(0.4);
     }
-    if (showR && rep.summary?.replica?.total) {
-        const r = rep.summary.replica;
-        sumBits.push(`Replikasyon: ${r.total} makine (${r.ok} Success${r.warn ? ` / ${r.warn} Warning` : ''}${r.fail ? ` / ${r.fail} Failed` : ''})`);
-    }
-    if (sumBits.length) {
-        doc.font(FB).fontSize(9.5).fillColor(hx(COLOR.dark)).text(sumBits.join('   ·   '), L, doc.y, { width: W });
-        doc.moveDown(0.6);
+    if (rep.daysTrimmed) {
+        doc.font(F).fontSize(8).fillColor(hx(COLOR.gray)).text('Tablo dönemin son 10 gününü gösterir.', L, doc.y, { width: W });
+        doc.moveDown(0.3);
     }
     // İç uyarılar / sunucu hataları müşteri PDF'ine BİLEREK yazılmaz —
     // gönderen taraf loglar; veri yoksa mail zaten gönderilmez
@@ -419,51 +418,74 @@ export function simpleReportToPdf(rep, stream) {
     if (!(rep.vms || []).length) {
         doc.moveDown(0.5);
         doc.font(F).fontSize(10).fillColor(hx(COLOR.gray))
-            .text(`Son ${rep.days} günde bu müşteriyle eşleşen job koşusu bulunamadı.`, L, doc.y, { width: W });
+            .text(rep.running
+                ? 'Yedekleme görevi şu an çalışıyor; henüz tamamlanmış makine sonucu oluşmadı.'
+                : `Son ${rep.days} günde bu müşteriyle eşleşen job koşusu bulunamadı.`, L, doc.y, { width: W });
     } else {
-        // Tek tablo: Makine | (Backup) | (Replikasyon)
-        const colRes = 110;
-        const colVm = W - colRes * ((showB ? 1 : 0) + (showR ? 1 : 0));
-        const header = (py0) => {
-            let py = py0;
-            doc.moveTo(L, py).lineTo(R, py).lineWidth(0.8).strokeColor('#333333').stroke();
-            py += 4;
-            doc.font(FB).fontSize(8.5).fillColor(hx(COLOR.dark)).text('Makine', L + 2, py, { lineBreak: false });
-            let x = L + colVm;
-            if (showB) { doc.font(FB).fontSize(8.5).text('Backup', x, py, { width: colRes - 4, align: 'right', lineBreak: false }); x += colRes; }
-            if (showR) { doc.font(FB).fontSize(8.5).text('Replikasyon', x, py, { width: colRes - 4, align: 'right', lineBreak: false }); }
-            py += 14;
-            doc.moveTo(L, py - 2).lineTo(R, py - 2).lineWidth(0.4).strokeColor(hx(COLOR.rowline)).stroke();
-            return py;
-        };
-        let startY = doc.y + 2;
-        if (startY > doc.page.height - doc.page.margins.bottom - 60) {
-            doc.addPage();
-            startY = doc.page.margins.top;
-        }
-        let py = header(startY);
-        for (const v of rep.vms) {
-            if (py > doc.page.height - doc.page.margins.bottom - 18) {
+        const kinds = [];
+        if (showB && rep.summary?.backup?.total) kinds.push(['backup', 'Backup', rep.summary.backup]);
+        if (showR && rep.summary?.replica?.total) kinds.push(['replica', 'Replikasyon', rep.summary.replica]);
+        for (const [kind, label, sum] of kinds) {
+            const cols = (rep.pivotDays || []).filter((d) => rep.vms.some((v) => v[kind] && v[kind][d]));
+            const vrows = rep.vms.filter((v) => v[kind] && Object.keys(v[kind]).length);
+            if (!cols.length || !vrows.length) continue;
+            // Sütun ölçüleri: gün sütunları eşit, kalan makine adına; dar sütunda
+            // saat satırı atlanır ve fontlar küçülür
+            const colDay = Math.max(40, Math.min(84, Math.floor((W - 170) / cols.length)));
+            const colVm = W - colDay * cols.length;
+            const withTime = colDay >= 54;
+            const rowH = withTime ? 21 : 13.5;
+            const cellFont = colDay < 50 ? 7.2 : 8.2;
+            const maxName = Math.max(16, Math.floor(colVm / 4.6));
+            const header = (py0) => {
+                let py = py0;
+                doc.moveTo(L, py).lineTo(R, py).lineWidth(0.8).strokeColor('#333333').stroke();
+                py += 4;
+                doc.font(FB).fontSize(8.5).fillColor(hx(COLOR.dark)).text('Makine', L + 2, py, { lineBreak: false });
+                cols.forEach((d, i) => {
+                    doc.font(FB).fontSize(8.5).fillColor(hx(COLOR.dark)).text(fmtDay(d), L + colVm + i * colDay, py, { width: colDay - 4, align: 'right', lineBreak: false });
+                });
+                py += 14;
+                doc.moveTo(L, py - 2).lineTo(R, py - 2).lineWidth(0.4).strokeColor(hx(COLOR.rowline)).stroke();
+                return py;
+            };
+            // Tür başlığı + özet satırı (gerekirse yeni sayfada)
+            if (doc.y > bottomLimit() - 90) {
                 doc.addPage();
-                py = header(doc.page.margins.top);
+                doc.y = doc.page.margins.top;
             }
-            // pdfkit width verilince lineBreak:false'a rağmen sarabiliyor —
-            // uzun ad satır düzenini bozmasın diye elle kısaltılır
-            const nm = String(v.name);
-            doc.font(F).fontSize(8.6).fillColor(hx(COLOR.dark)).text(nm.length > 55 ? nm.slice(0, 54) + '…' : nm, L + 2, py, { width: colVm - 8, lineBreak: false });
-            let x = L + colVm;
-            if (showB) {
-                doc.font(FB).fontSize(8.6).fillColor(hx(resColor(v.backup))).text(v.backup || '—', x, py, { width: colRes - 4, align: 'right', lineBreak: false });
-                x += colRes;
+            doc.font(FB).fontSize(11.5).fillColor(hx(COLOR.dark)).text(label, L, doc.y + (kinds.length > 1 ? 6 : 0));
+            const sumTxt = `${sum.total} makine (${sum.ok} Success${sum.warn ? ` / ${sum.warn} Warning` : ''}${sum.fail ? ` / ${sum.fail} Failed` : ''}${sum.running ? ` / ${sum.running} çalışıyor` : ''})`;
+            doc.font(F).fontSize(8.5).fillColor(hx(COLOR.gray)).text(sumTxt, L, doc.y + 1);
+            let py = header(doc.y + 4);
+            for (const v of vrows) {
+                if (py > bottomLimit() - rowH - 4) {
+                    doc.addPage();
+                    py = header(doc.page.margins.top);
+                }
+                // pdfkit width verilince lineBreak:false'a rağmen sarabiliyor —
+                // uzun ad satır düzenini bozmasın diye elle kısaltılır
+                const nm = String(v.name);
+                const nmY = withTime ? py + 4 : py;
+                doc.font(F).fontSize(8.4).fillColor(hx(COLOR.dark)).text(nm.length > maxName ? nm.slice(0, maxName - 1) + '…' : nm, L + 2, nmY, { width: colVm - 8, lineBreak: false });
+                cols.forEach((d, i) => {
+                    const c = v[kind][d];
+                    const x = L + colVm + i * colDay;
+                    if (!c) {
+                        doc.font(F).fontSize(cellFont).fillColor('#C3C8CD').text('—', x, nmY, { width: colDay - 4, align: 'right', lineBreak: false });
+                        return;
+                    }
+                    doc.font(FB).fontSize(cellFont).fillColor(hx(resColor(c.result))).text(String(c.result), x, py + 1, { width: colDay - 4, align: 'right', lineBreak: false });
+                    if (withTime && c.time) {
+                        doc.font(F).fontSize(6.8).fillColor(hx(COLOR.gray)).text(fmtHm(c.time), x, py + 11, { width: colDay - 4, align: 'right', lineBreak: false });
+                    }
+                });
+                py += rowH;
+                doc.moveTo(L, py - 2.5).lineTo(R, py - 2.5).lineWidth(0.3).strokeColor('#E3E7EA').stroke();
             }
-            if (showR) {
-                doc.font(FB).fontSize(8.6).fillColor(hx(resColor(v.replica))).text(v.replica || '—', x, py, { width: colRes - 4, align: 'right', lineBreak: false });
-            }
-            py += 13.5;
-            doc.moveTo(L, py - 3).lineTo(R, py - 3).lineWidth(0.3).strokeColor('#E3E7EA').stroke();
+            doc.y = py + 6;
+            doc.x = L;
         }
-        doc.y = py + 2;
-        doc.x = L;
     }
 
     const range = doc.bufferedPageRange();

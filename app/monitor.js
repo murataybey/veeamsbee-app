@@ -574,6 +574,8 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
             const sessions = [];
             const seenSes = new Set();
             let reachedCutoff = false;
+            let priorSkip = 0; // pencere sınırının bulunduğu sayfa (önceki-koşu araması buradan sürer)
+            let historyExhausted = false; // geçmiş pencere içinde tükendi: daha eski koşu yok
             outer: for (let skip = 0, page = 0; page < 24; page++, skip += 500) {
                 const sUrl = `/api/v1/sessions?limit=500&skip=${skip}&orderColumn=CreationTime&orderAsc=false`;
                 let res = await restGet(srv, auth, sUrl, 60000).catch(() => null);
@@ -584,14 +586,15 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
                 const data = res.json?.data || [];
                 for (const x of data) {
                     const t = x.creationTime ? new Date(x.creationTime).getTime() : 0;
-                    if (t < cutoff) { reachedCutoff = true; break outer; }
+                    if (t < cutoff) { reachedCutoff = true; priorSkip = skip; break outer; }
                     if (x.id) {
                         if (seenSes.has(x.id)) continue;
                         seenSes.add(x.id);
                     }
                     sessions.push(x);
                 }
-                if (data.length < 500) { reachedCutoff = true; break; }
+                if (data.length < 500) { reachedCutoff = true; historyExhausted = true; break; }
+                priorSkip = skip + 500;
             }
             if (!reachedCutoff) {
                 sres.warnings.push(`Oturum geçmişi çok kalabalık: dönemin tamamı taranamadı, en yeni ${sessions.length} oturum değerlendirildi.`);
@@ -614,30 +617,41 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
                 sres.warnings.push(`Dönemde ${candidates.length} job koşusu var; en yeni ${FETCH_CAP} tanesi değerlendirildi.`);
             }
             const picked = candidates.slice(0, FETCH_CAP);
+            const isDone = (x) => !!(x.result?.result && x.result.result !== 'None');
+            // Bir koşunun görev listesi: 4×500 sayfalanır (500+ makineli ortak job
+            // kuyruğu kaybetmesin), sayfa başına 1 tekrar
+            const fetchTasks = async (x) => {
+                const tasks = [];
+                let taskTotal = null;
+                for (let tskip = 0, tp = 0; tp < 4; tp++, tskip += 500) {
+                    const tUrl = `/api/v1/sessions/${encodeURIComponent(x.id)}/taskSessions?limit=500&skip=${tskip}`;
+                    let tRes = await restGet(srv, auth, tUrl, 90000).catch(() => null);
+                    if (!tRes || tRes.status !== 200) tRes = await restGet(srv, auth, tUrl, 90000).catch(() => null);
+                    if (!tRes || tRes.status !== 200) {
+                        if (tp === 0) return { err: 'makine listesi alınamadı' };
+                        break;
+                    }
+                    const data = tRes.json?.data || [];
+                    taskTotal = tRes.json?.pagination?.total ?? taskTotal;
+                    tasks.push(...data);
+                    if (data.length < 500) break;
+                }
+                const warn = taskTotal != null && tasks.length < taskTotal
+                    ? `görev listesinin tamamı okunamadı (${tasks.length}/${taskTotal})` : null;
+                return { tasks, warn };
+            };
+            const toRows = (tasks) => (vmMatch ? tasks.filter((t2) => vmMatch(t2.name)) : tasks)
+                .map((t2) => ({ name: t2.name, result: t2.result?.result && t2.result.result !== 'None' ? t2.result.result : (t2.state || null) }));
             const collected = [];
             for (let i = 0; i < picked.length; i += 4) {
                 await Promise.all(picked.slice(i, i + 4).map(async ({ x, jobName }) => {
-                    // Görevler 4×500 sayfalanır (500+ makineli ortak job kuyruğu kaybetmesin)
-                    const tasks = [];
-                    let taskTotal = null;
-                    for (let tskip = 0, tp = 0; tp < 4; tp++, tskip += 500) {
-                        const tUrl = `/api/v1/sessions/${encodeURIComponent(x.id)}/taskSessions?limit=500&skip=${tskip}`;
-                        let tRes = await restGet(srv, auth, tUrl, 90000).catch(() => null);
-                        if (!tRes || tRes.status !== 200) tRes = await restGet(srv, auth, tUrl, 90000).catch(() => null);
-                        if (!tRes || tRes.status !== 200) {
-                            if (tp === 0) { collected.push({ x, jobName, err: 'makine listesi alınamadı' }); return; }
-                            break;
-                        }
-                        const data = tRes.json?.data || [];
-                        taskTotal = tRes.json?.pagination?.total ?? taskTotal;
-                        tasks.push(...data);
-                        if (data.length < 500) break;
+                    const fr = await fetchTasks(x);
+                    if (fr.err) {
+                        sres.warnings.push(`"${jobName}" (${x.creationTime?.slice(0, 16) || '?'}) koşusunun ${fr.err}.`);
+                        return;
                     }
-                    if (taskTotal != null && tasks.length < taskTotal) {
-                        collected.push({ x, jobName, warn: `görev listesinin tamamı okunamadı (${tasks.length}/${taskTotal})` });
-                    }
-                    const rows = (vmMatch ? tasks.filter((t2) => vmMatch(t2.name)) : tasks)
-                        .map((t2) => ({ name: t2.name, result: t2.result?.result && t2.result.result !== 'None' ? t2.result.result : (t2.state || null) }));
+                    if (fr.warn) sres.warnings.push(`"${jobName}" (${x.creationTime?.slice(0, 16) || '?'}): ${fr.warn}.`);
+                    const rows = toRows(fr.tasks);
                     if (vmMatch && !rows.length) return; // bu koşuda bu müşterinin makinesi yok
                     const sev = (r) => (r === 'Failed' ? 0 : r === 'Warning' ? 1 : r === 'Success' ? 3 : 2);
                     rows.sort((a, b2) => sev(a.result) - sev(b2.result) || String(a.name).localeCompare(String(b2.name), 'tr'));
@@ -646,48 +660,116 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
             }
             // Paralel toplandı — yeniden eskiye kronolojik sıraya koy
             collected.sort((a, b2) => new Date(b2.x.creationTime || 0) - new Date(a.x.creationTime || 0));
+            const kindOf = (x) => (x.sessionType === 'ReplicaJob' ? 'replica' : 'backup');
+            // Devam eden koşu tespiti: pencerede o türde TAMAMLANMIŞ sonuç yoksa,
+            // müşteri "koşu bulunamadı" yerine "görev çalışıyor" + bir önceki
+            // tamamlanmış günün sonuçlarını görmeli → geriye doğru taranır
+            const doneRows = { backup: false, replica: false };
+            const runSeen = { backup: false, replica: false };
             for (const r of collected) {
-                if (r.err) {
-                    sres.warnings.push(`"${r.jobName}" (${r.x.creationTime?.slice(0, 16) || '?'}) koşusunun ${r.err}.`);
-                    continue;
+                const k = kindOf(r.x);
+                if (r.rows.some((v) => /^(Success|Warning|Failed)$/.test(v.result || ''))) doneRows[k] = true;
+                if (!isDone(r.x)) runSeen[k] = true;
+            }
+            if (!vmMatch) {
+                // Görev listesi henüz oluşmamış (Pending) koşular: ortak job'da hangi
+                // müşteriye ait olduğu bilinemez, yalnız ada-göre modda sayılır
+                for (const { x } of picked) if (!isDone(x)) runSeen[kindOf(x)] = true;
+            }
+            // Önceki tamamlanmış koşu GÜNÜNÜN tüm eşleşen koşuları alınır (tek koşu
+            // değil: ilk bulunan bir retry olabilir ve yalnız düşen makineleri taşır)
+            const findPrior = async (kind) => {
+                // Pencere tam taranamadıysa geri dolgu YAPILMAZ: pencere içindeki
+                // görülmemiş tamamlanmış koşular varken daha eski gün getirmek yanlış olur
+                if (historyExhausted || !reachedCutoff) return [];
+                const found = [];
+                let targetDay = null;
+                let tried = 0;
+                for (let skip = priorSkip, p = 0; p < 8; p++, skip += 500) {
+                    const sUrl = `/api/v1/sessions?limit=500&skip=${skip}&orderColumn=CreationTime&orderAsc=false`;
+                    let res = await restGet(srv, auth, sUrl, 60000).catch(() => null);
+                    if (!res || res.status !== 200) res = await restGet(srv, auth, sUrl, 60000).catch(() => null);
+                    if (!res || res.status !== 200) return found;
+                    const data = res.json?.data || [];
+                    for (const x of data) {
+                        const tms = x.creationTime ? new Date(x.creationTime).getTime() : 0;
+                        if (tms >= cutoff) continue;
+                        if (x.id && seenSes.has(x.id)) continue; // sayfa kayması: aynı koşu iki kez gelmesin
+                        const day = String(x.creationTime || '').slice(0, 10);
+                        if (targetDay && day !== targetDay) return found;
+                        if (x.sessionType !== (kind === 'replica' ? 'ReplicaJob' : 'BackupJob')) continue;
+                        if (!isDone(x)) continue;
+                        const jobName = String(x.name || '').replace(/\s*\([^)]*\)\s*$/, '');
+                        if (!vmMatch && !(trLower(jobName).includes(q) || (cfgMatchIds && cfgMatchIds.has(x.jobId)))) continue;
+                        // Klasör modunda job-önfiltresi yok (ortak job'da süzme görev
+                        // listesinden yapılır): çok müşterili sunucuda diğer müşterilerin
+                        // koşuları deneme hakkını yemesin diye sınır geniş tutulur
+                        if (tried >= 24 || found.length >= 12) return found;
+                        tried += 1;
+                        const fr = await fetchTasks(x);
+                        if (fr.err || !fr.tasks) continue;
+                        const rows = toRows(fr.tasks);
+                        if (!rows.length) continue;
+                        targetDay = targetDay || day;
+                        if (x.id) seenSes.add(x.id);
+                        found.push({ x, jobName, rows, prior: true });
+                    }
+                    if (data.length < 500) return found;
                 }
-                if (r.warn) {
-                    sres.warnings.push(`"${r.jobName}" (${r.x.creationTime?.slice(0, 16) || '?'}): ${r.warn}.`);
-                    if (!r.rows) continue;
-                }
-                if (!r.rows) continue;
+                return found;
+            };
+            for (const k of ['backup', 'replica']) {
+                if ((k === 'backup' && types === 'replica') || (k === 'replica' && types === 'backup')) continue;
+                if (runSeen[k] && !doneRows[k]) collected.push(...await findPrior(k));
+            }
+            sres.runningKinds = ['backup', 'replica'].filter((k) => runSeen[k]);
+            for (const r of collected) {
                 sres.sessions.push({
                     job: r.jobName,
                     kind: r.x.sessionType === 'ReplicaJob' ? 'Replikasyon' : 'Backup',
                     time: r.x.endTime || r.x.creationTime || null,
-                    result: r.x.result?.result && r.x.result.result !== 'None' ? r.x.result.result : (/work/i.test(r.x.state || '') ? 'Çalışıyor' : (r.x.state || null)),
+                    result: isDone(r.x) ? r.x.result.result : 'Çalışıyor',
                     vms: r.rows,
+                    prior: r.prior || false,
                 });
             }
-            if (!sres.sessions.length && !sres.warnings.length) {
+            if (!collected.length && !sres.warnings.length && !sres.runningKinds.length) {
                 sres.note = `Son ${nDays} günde bu müşteriyle eşleşen job koşusu bulunamadı.`;
             }
-            // Makine bazında tür başına EN GÜNCEL sonuç — mail/PDF yalnız bunu
-            // gösterir: retry koşuları ve job-seviyesi sonuç rozetleri müşteriyi
-            // yanıltıyordu (job Failed olup müşterinin makineleri Success olabiliyor)
+            // GÜN × MAKİNE pivotu: hücre = o günün en güncel TAMAMLANMIŞ sonucu
+            // (retry'lar böyle doğru çöker); tamamlanmış yoksa ve koşu sürüyorsa
+            // 'Çalışıyor'. Bitmiş koşudaki sonuçsuz görevler (atlanan makine) yok sayılır.
             const vmAgg = new Map();
             for (const r of collected) {
-                if (!r.rows) continue;
-                const kind = r.x.sessionType === 'ReplicaJob' ? 'replica' : 'backup';
+                const sesDone = isDone(r.x);
+                const kind = kindOf(r.x);
                 const t = r.x.endTime || r.x.creationTime || null;
+                const day = String(t || '').slice(0, 10);
+                if (!day) continue;
                 for (const v of r.rows) {
-                    // Yalnız TAMAMLANMIŞ görev sonuçları yarışır: koşmakta olan
-                    // oturumun InProgress/Pending görevleri son bitmiş sonucu ezmesin
-                    if (!/^(Success|Warning|Failed)$/.test(v.result || '')) continue;
-                    const key = trLower(String(v.name || ''));
-                    if (!vmAgg.has(key)) {
-                        vmAgg.set(key, { name: v.name, backup: null, backupTime: null, replica: null, replicaTime: null });
+                    const vDone = /^(Success|Warning|Failed)$/.test(v.result || '');
+                    // Bitmiş koşuda sonuçsuz görev: job tümüyle Failed ise makineye hiç
+                    // sıra gelmemiştir → o gün Failed sayılır ("koşu bulunamadı" değil);
+                    // job Failed değilse (atlanan/devre dışı makine) yok sayılır
+                    let eff = v.result;
+                    if (!vDone) {
+                        if (sesDone) {
+                            if (r.x.result?.result !== 'Failed') continue;
+                            eff = 'Failed';
+                        } else {
+                            eff = 'Çalışıyor';
+                        }
                     }
-                    const e = vmAgg.get(key);
-                    // "En güncel" her yerde aynı ölçüyle: oturumun bitiş zamanı
-                    if (!e[kind] || new Date(t || 0).getTime() > new Date(e[kind + 'Time'] || 0).getTime()) {
-                        e[kind] = v.result;
-                        e[kind + 'Time'] = t;
+                    const key = trLower(String(v.name || ''));
+                    if (!vmAgg.has(key)) vmAgg.set(key, { name: v.name, backup: {}, replica: {} });
+                    const cells = vmAgg.get(key)[kind];
+                    const cur = cells[day];
+                    if (eff !== 'Çalışıyor') {
+                        if (!cur || !cur.done || new Date(t || 0).getTime() > new Date(cur.time || 0).getTime()) {
+                            cells[day] = { result: eff, time: t, done: true };
+                        }
+                    } else if (!cur) {
+                        cells[day] = { result: 'Çalışıyor', time: t, done: false };
                     }
                 }
             }
@@ -698,39 +780,79 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
         return sres;
     }));
 
-    // Sunucular arası birleşik makine tablosu: aynı makine iki sunucuda da
-    // görünüyorsa tür başına en güncel zamanlı sonuç kazanır
+    // Sunucular arası birleşik GÜN×MAKİNE pivotu: aynı makine iki sunucuda da
+    // görünüyorsa hücre bazında tamamlanmış ve daha yeni olan kazanır
     const mergedVms = new Map();
     for (const s of out.servers) {
         if (s.error) continue;
         for (const v of s.vms || []) {
             const key = trLower(String(v.name || ''));
             if (!mergedVms.has(key)) {
-                mergedVms.set(key, { ...v });
+                mergedVms.set(key, { name: v.name, backup: { ...v.backup }, replica: { ...v.replica } });
                 continue;
             }
             const e = mergedVms.get(key);
             for (const k of ['backup', 'replica']) {
-                if (v[k] && (!e[k] || new Date(v[k + 'Time'] || 0).getTime() > new Date(e[k + 'Time'] || 0).getTime())) {
-                    e[k] = v[k];
-                    e[k + 'Time'] = v[k + 'Time'];
+                for (const [day, cell] of Object.entries(v[k] || {})) {
+                    const cur = e[k][day];
+                    if (!cur || (cell.done && (!cur.done || new Date(cell.time || 0).getTime() > new Date(cur.time || 0).getTime()))) {
+                        e[k][day] = cell;
+                    }
                 }
             }
         }
     }
+    // Pivot sütunları: hücresi olan günler, eskiden yeniye; tablo en çok son 10
+    // günü taşır. Kesilen günlerin hücreleri de ATILIR ki özet sayıları ile
+    // görünen tablo birbirini tutsun; hücresi kalmayan makine listeden düşer.
+    // DİKKAT: out.days dönemin GÜN SAYISIDIR (başlık/konu metinleri kullanır),
+    // tarih sütunları out.pivotDays'tedir.
+    const daySet = new Set();
+    for (const v of mergedVms.values()) {
+        for (const k of ['backup', 'replica']) for (const day of Object.keys(v[k] || {})) daySet.add(day);
+    }
+    let pivotDays = [...daySet].sort();
+    if (pivotDays.length > 10) {
+        out.daysTrimmed = pivotDays.length - 10;
+        pivotDays = pivotDays.slice(-10);
+        const show = new Set(pivotDays);
+        for (const [key, v] of mergedVms) {
+            for (const k of ['backup', 'replica']) {
+                for (const day of Object.keys(v[k] || {})) if (!show.has(day)) delete v[k][day];
+            }
+            if (!Object.keys(v.backup).length && !Object.keys(v.replica).length) mergedVms.delete(key);
+        }
+    }
+    out.pivotDays = pivotDays;
+    out.running = out.servers.some((s) => (s.runningKinds || []).length > 0);
+    // Makine başına özet: en güncel tamamlanmış sonuç; hiç yoksa 'Çalışıyor'
+    const latest = (cells) => {
+        let best = null;
+        let running = null;
+        for (const c of Object.values(cells || {})) {
+            if (c.done) {
+                if (!best || new Date(c.time || 0).getTime() > new Date(best.time || 0).getTime()) best = c;
+            } else if (!running) running = c;
+        }
+        return best || running || null;
+    };
+    for (const v of mergedVms.values()) {
+        v.backupLatest = latest(v.backup)?.result || null;
+        v.replicaLatest = latest(v.replica)?.result || null;
+    }
     const sevOrd = (r) => (r === 'Failed' ? 0 : r === 'Warning' ? 1 : r === 'Success' ? 3 : r ? 2 : 9);
-    const vmRank = (v) => Math.min(sevOrd(v.backup), sevOrd(v.replica));
+    const vmRank = (v) => Math.min(sevOrd(v.backupLatest), sevOrd(v.replicaLatest));
     out.vms = [...mergedVms.values()].sort((a, b) => vmRank(a) - vmRank(b) || String(a.name).localeCompare(String(b.name), 'tr'));
     const cnt = (kind) => {
-        const c = { total: 0, ok: 0, warn: 0, fail: 0, other: 0 };
+        const c = { total: 0, ok: 0, warn: 0, fail: 0, running: 0 };
         for (const v of out.vms) {
-            const r = v[kind];
+            const r = v[kind + 'Latest'];
             if (!r) continue;
             c.total += 1;
             if (r === 'Success') c.ok += 1;
             else if (r === 'Warning') c.warn += 1;
             else if (r === 'Failed') c.fail += 1;
-            else c.other += 1;
+            else c.running += 1;
         }
         return c;
     };

@@ -243,33 +243,51 @@ async function sendReportMailCore(entry) {
     }
     const buf = await pdfBuffer(rep);
 
-    const resColor = (r) => (r === 'Success' ? '#1D9E54' : r === 'Warning' ? '#D97706' : r === 'Failed' ? '#DC2626' : '#6B7480');
+    const resColor = (r) => (r === 'Success' ? '#1D9E54' : r === 'Warning' ? '#D97706' : r === 'Failed' ? '#DC2626' : r === 'Çalışıyor' ? '#2563EB' : '#6B7480');
     const showB = (rep.types || 'all') !== 'replica';
     const showR = (rep.types || 'all') !== 'backup';
-    const sumParts = [];
-    if (showB && rep.summary.backup.total) {
-        const b = rep.summary.backup;
-        sumParts.push(`<b>Backup:</b> ${b.total} makine — <span style="color:#1D9E54">${b.ok} Success</span>${b.warn ? ` · <span style="color:#D97706">${b.warn} Warning</span>` : ''}${b.fail ? ` · <span style="color:#DC2626">${b.fail} Failed</span>` : ''}`);
-    }
-    if (showR && rep.summary.replica.total) {
-        const r = rep.summary.replica;
-        sumParts.push(`<b>Replikasyon:</b> ${r.total} makine — <span style="color:#1D9E54">${r.ok} Success</span>${r.warn ? ` · <span style="color:#D97706">${r.warn} Warning</span>` : ''}${r.fail ? ` · <span style="color:#DC2626">${r.fail} Failed</span>` : ''}`);
-    }
-    const cellStyle = 'padding:5px 10px;border-bottom:1px solid #EEF1F3';
-    const headRow = `<tr><th style="text-align:left;${cellStyle};border-bottom:2px solid #333333">Makine</th>`
-        + (showB ? `<th style="text-align:right;${cellStyle};border-bottom:2px solid #333333">Backup</th>` : '')
-        + (showR ? `<th style="text-align:right;${cellStyle};border-bottom:2px solid #333333">Replikasyon</th>` : '') + '</tr>';
-    const vmRows = rep.vms.map((v) => `<tr><td style="${cellStyle}">${esc(v.name)}</td>`
-        + (showB ? `<td style="${cellStyle};text-align:right;font-weight:600;color:${resColor(v.backup)}">${esc(v.backup || '—')}</td>` : '')
-        + (showR ? `<td style="${cellStyle};text-align:right;font-weight:600;color:${resColor(v.replica)}">${esc(v.replica || '—')}</td>` : '')
-        + '</tr>').join('');
-    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222;max-width:680px">`
+    const fmtDay = (d) => `${d.slice(8, 10)}.${d.slice(5, 7)}`;
+    const fmtHm = (iso) => String(iso || '').slice(11, 16);
+    const cellStyle = 'padding:5px 8px;border-bottom:1px solid #EEF1F3';
+    // Tür başına pivot tablo: satır = makine, sütun = gün, hücre = o günün
+    // en güncel sonucu (+saat). Veeam ONE günlük durum görünümü gibi.
+    const kindTable = (kind, label) => {
+        const sum = rep.summary[kind];
+        if (!sum || !sum.total) return '';
+        const cols = (rep.pivotDays || []).filter((d) => rep.vms.some((v) => v[kind] && v[kind][d]));
+        if (!cols.length) return '';
+        const sumLine = `${sum.total} makine — <span style="color:#1D9E54">${sum.ok} Success</span>`
+            + (sum.warn ? ` · <span style="color:#D97706">${sum.warn} Warning</span>` : '')
+            + (sum.fail ? ` · <span style="color:#DC2626">${sum.fail} Failed</span>` : '')
+            + (sum.running ? ` · <span style="color:#2563EB">${sum.running} çalışıyor</span>` : '');
+        const head = `<tr><th style="text-align:left;${cellStyle};border-bottom:2px solid #333333">Makine</th>`
+            + cols.map((d) => `<th style="text-align:center;${cellStyle};border-bottom:2px solid #333333;white-space:nowrap">${fmtDay(d)}</th>`).join('') + '</tr>';
+        const rows = rep.vms.filter((v) => v[kind] && Object.keys(v[kind]).length).map((v) => {
+            const tds = cols.map((d) => {
+                const c = v[kind][d];
+                if (!c) return `<td style="${cellStyle};text-align:center;color:#C3C8CD">—</td>`;
+                return `<td style="${cellStyle};text-align:center;white-space:nowrap">`
+                    + `<span style="font-weight:600;color:${resColor(c.result)}">${esc(c.result)}</span>`
+                    + (c.time ? `<br><span style="color:#9AA0A6;font-size:11px">${esc(fmtHm(c.time))}</span>` : '')
+                    + '</td>';
+            }).join('');
+            return `<tr><td style="${cellStyle}">${esc(v.name)}</td>${tds}</tr>`;
+        }).join('');
+        return `<h3 style="margin:14px 0 2px">${label}</h3>`
+            + `<p style="margin:0 0 6px;font-size:13px">${sumLine}</p>`
+            + `<table style="width:100%;border-collapse:collapse;font-size:13px">${head}${rows}</table>`;
+    };
+    const emptyText = rep.running
+        ? 'Yedekleme görevi şu an çalışıyor; henüz tamamlanmış makine sonucu oluşmadı.'
+        : `Son ${rep.days} günde bu müşteriyle eşleşen job koşusu bulunamadı.`;
+    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222;max-width:720px">`
         + `<h2 style="margin:0 0 4px">${esc(entry.query)} — Son ${rep.days} Gün Yedekleme Sonuçları</h2>`
         + `<p style="color:#777777;margin:0 0 10px">${trDate()} · Siaflex Sbee</p>`
-        + (sumParts.length ? `<p style="margin:0 0 10px">${sumParts.join('<br>')}</p>` : '')
+        + (rep.running ? `<p style="margin:0 0 8px;color:#2563EB">⏳ Yedekleme görevi şu an çalışıyor — bitmemiş makineler "Çalışıyor" olarak işaretlidir.</p>` : '')
+        + (rep.daysTrimmed ? `<p style="margin:0 0 8px;color:#9AA0A6;font-size:12px">Tablo dönemin son 10 gününü gösterir.</p>` : '')
         + (rep.vms.length
-            ? `<table style="width:100%;border-collapse:collapse;font-size:13px">${headRow}${vmRows}</table>`
-            : `<p style="color:#6B7480">Son ${rep.days} günde bu müşteriyle eşleşen job koşusu bulunamadı.</p>`)
+            ? (showB ? kindTable('backup', 'Backup') : '') + (showR ? kindTable('replica', 'Replikasyon') : '')
+            : `<p style="color:#6B7480">${emptyText}</p>`)
         + `<p style="color:#9AA0A6;font-size:12px;margin-top:14px">Aynı içerik ekte PDF olarak da vardır.</p></div>`;
 
     await transport().sendMail({
