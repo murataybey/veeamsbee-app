@@ -641,8 +641,14 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
                 return { tasks, warn };
             };
             const toRows = (tasks) => (vmMatch ? tasks.filter((t2) => vmMatch(t2.name)) : tasks)
-                .map((t2) => ({ name: t2.name, result: t2.result?.result && t2.result.result !== 'None' ? t2.result.result : (t2.state || null) }));
+                .map((t2) => ({
+                    name: t2.name,
+                    result: t2.result?.result && t2.result.result !== 'None' ? t2.result.result : (t2.state || null),
+                    tEnd: t2.endTime || null,
+                    tCreate: t2.creationTime || null,
+                }));
             const collected = [];
+            const emptyRunning = []; // koşan ama görev listesi henüz boş oturumlar (yeni başlamış retry)
             for (let i = 0; i < picked.length; i += 4) {
                 await Promise.all(picked.slice(i, i + 4).map(async ({ x, jobName }) => {
                     const fr = await fetchTasks(x);
@@ -652,6 +658,7 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
                     }
                     if (fr.warn) sres.warnings.push(`"${jobName}" (${x.creationTime?.slice(0, 16) || '?'}): ${fr.warn}.`);
                     const rows = toRows(fr.tasks);
+                    if (!rows.length && !isDone(x)) emptyRunning.push(x);
                     if (vmMatch && !rows.length) return; // bu koşuda bu müşterinin makinesi yok
                     const sev = (r) => (r === 'Failed' ? 0 : r === 'Warning' ? 1 : r === 'Success' ? 3 : 2);
                     rows.sort((a, b2) => sev(a.result) - sev(b2.result) || String(a.name).localeCompare(String(b2.name), 'tr'));
@@ -743,9 +750,7 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
             for (const r of collected) {
                 const sesDone = isDone(r.x);
                 const kind = kindOf(r.x);
-                const t = r.x.endTime || r.x.creationTime || null;
-                const day = String(t || '').slice(0, 10);
-                if (!day) continue;
+                const sesT = r.x.endTime || r.x.creationTime || null;
                 for (const v of r.rows) {
                     const vDone = /^(Success|Warning|Failed)$/.test(v.result || '');
                     // Bitmiş koşuda sonuçsuz görev: job tümüyle Failed ise makineye hiç
@@ -760,16 +765,41 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
                             eff = 'Çalışıyor';
                         }
                     }
+                    const done = eff !== 'Çalışıyor';
+                    // Hücre zamanı GÖREV bazlıdır: bitmiş görevde görevin bitiş saati,
+                    // koşan/bekleyen görevde koşunun başlangıcı
+                    const ct = done ? (v.tEnd || sesT) : (v.tCreate || r.x.creationTime || sesT);
+                    const day = String(ct || '').slice(0, 10);
+                    if (!day) continue;
                     const key = trLower(String(v.name || ''));
                     if (!vmAgg.has(key)) vmAgg.set(key, { name: v.name, backup: {}, replica: {} });
                     const cells = vmAgg.get(key)[kind];
                     const cur = cells[day];
-                    if (eff !== 'Çalışıyor') {
-                        if (!cur || !cur.done || new Date(t || 0).getTime() > new Date(cur.time || 0).getTime()) {
-                            cells[day] = { result: eff, time: t, done: true };
-                        }
-                    } else if (!cur) {
-                        cells[day] = { result: 'Çalışıyor', time: t, done: false };
+                    // EN YENİ durum kazanır: retry başladıysa eski Failed nihai gibi
+                    // gösterilmez (hücre 'Çalışıyor'a döner), retry bitince gerçek
+                    // sonuç yazılır. Failed ancak sonrasında yeniden deneme yoksa kalır.
+                    // Eşit zamanda tamamlanmış olan tercih edilir.
+                    const ctMs = new Date(ct || 0).getTime();
+                    const curMs = cur ? new Date(cur.time || 0).getTime() : -1;
+                    if (!cur || ctMs > curMs || (ctMs === curMs && done && !cur.done)) {
+                        cells[day] = { result: eff, time: ct, done, jobId: r.x.jobId || null };
+                    }
+                }
+            }
+            // Görev listesi henüz oluşmamış koşan retry (ilk saniyeler): aynı job'ın
+            // o günkü Failed makineleri retry kapsamındadır → hücreleri 'Çalışıyor'a
+            // çevrilir ki eski Failed bu dar pencerede bile nihai gibi görünmesin
+            for (const x of emptyRunning) {
+                const kind = kindOf(x);
+                const rc = x.creationTime || null;
+                const day = String(rc || '').slice(0, 10);
+                if (!day || !x.jobId) continue;
+                for (const e of vmAgg.values()) {
+                    const c = e[kind][day];
+                    if (c && c.done && c.result === 'Failed' && c.jobId === x.jobId
+                        && new Date(c.time || 0).getTime() < new Date(rc).getTime()) {
+                        e[kind][day] = { result: 'Çalışıyor', time: rc, done: false, jobId: x.jobId };
+                        if (!sres.runningKinds.includes(kind)) sres.runningKinds.push(kind);
                     }
                 }
             }
@@ -795,7 +825,11 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
             for (const k of ['backup', 'replica']) {
                 for (const [day, cell] of Object.entries(v[k] || {})) {
                     const cur = e[k][day];
-                    if (!cur || (cell.done && (!cur.done || new Date(cell.time || 0).getTime() > new Date(cur.time || 0).getTime()))) {
+                    // Sunucular arasında da EN YENİ durum kazanır; eşit zamanda
+                    // tamamlanmış olan tercih edilir
+                    const cellMs = new Date(cell.time || 0).getTime();
+                    const curMs = cur ? new Date(cur.time || 0).getTime() : -1;
+                    if (!cur || cellMs > curMs || (cellMs === curMs && cell.done && !cur.done)) {
                         e[k][day] = cell;
                     }
                 }
@@ -825,16 +859,14 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
     }
     out.pivotDays = pivotDays;
     out.running = out.servers.some((s) => (s.runningKinds || []).length > 0);
-    // Makine başına özet: en güncel tamamlanmış sonuç; hiç yoksa 'Çalışıyor'
+    // Makine başına özet: EN YENİ durum (yeniden deneme sürüyorsa 'Çalışıyor' —
+    // eski Failed nihai sonuçmuş gibi sayılmaz)
     const latest = (cells) => {
         let best = null;
-        let running = null;
         for (const c of Object.values(cells || {})) {
-            if (c.done) {
-                if (!best || new Date(c.time || 0).getTime() > new Date(best.time || 0).getTime()) best = c;
-            } else if (!running) running = c;
+            if (!best || new Date(c.time || 0).getTime() > new Date(best.time || 0).getTime()) best = c;
         }
-        return best || running || null;
+        return best;
     };
     for (const v of mergedVms.values()) {
         v.backupLatest = latest(v.backup)?.result || null;
