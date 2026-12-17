@@ -589,7 +589,45 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
         const OBJ_CAP = 150;
         // VM filtresi ön taraması makine listelerini bir kez çeker; backupBlock yeniden sorgulamaz
         const objCache = new Map();
+        // VM filtresi modunda makine evreni global backupObjects'ten kurulur:
+        // backupId -> [{ obj, chain }] (chain: o makinenin o yedek zincirindeki noktaları, yeniden eskiye)
+        let vmObjIndex = null;
         const backupBlock = async (b, activeDays = 7) => {
+            // Hızlı yol: evren kurulduysa bu kaydın makineleri ve noktaları hazırdır;
+            // /backups/{id}/objects HİÇ çağrılmaz (SOBR'lı dev job'larda 290 sn'de bile
+            // dönmediği ölçüldü — job'ların sessizce rapordan düşmesinin nedeni buydu)
+            if (vmObjIndex) {
+                const vms = (vmObjIndex.get(b.id) || []).map(({ obj, chain }) => {
+                    if (dayWin) {
+                        for (const p of chain) {
+                            const t = p.creationTime ? new Date(p.creationTime).getTime() : 0;
+                            if (t >= dayWin.cutoff) {
+                                const day = String(p.creationTime).slice(0, 10);
+                                dayWin.backup[day] = (dayWin.backup[day] || 0) + 1;
+                            }
+                        }
+                    }
+                    const newestTs = chain[0]?.creationTime ? new Date(chain[0].creationTime).getTime() : 0;
+                    return {
+                        objId: obj.id,
+                        name: obj.name,
+                        active: newestTs > 0 && (Date.now() - newestTs) < activeDays * 86400000,
+                        restorePoints: chain.length,
+                        newest: chain[0]?.creationTime || null,
+                        oldest: chain.length ? chain[chain.length - 1].creationTime : null,
+                    };
+                });
+                return {
+                    name: b.name,
+                    activeCount: vms.filter((v) => v.active).length,
+                    staleCount: vms.filter((v) => !v.active).length,
+                    repository: b.repositoryName || null,
+                    vms,
+                    totalRestorePoints: vms.reduce((a, v) => a + (v.restorePoints || 0), 0),
+                    newestPoint: vms.map((v) => v.newest).filter(Boolean).sort().at(-1) || null,
+                    oldestPoint: vms.filter((v) => v.oldest).map((v) => v.oldest).sort()[0] || null,
+                };
+            }
             let objErr = null;
             let all;
             if (objCache.has(b.id)) {
@@ -698,12 +736,14 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
         // backup) — genel toplamlarda her makineyi bir kez say
         // Makineler tekil sayılır; restore point'ler zincir bazında toplanır
         // (her nokta tek bir zincire ait olduğundan çift sayım olmaz)
-        const seenObj = new Set();
+        const seenObj = new Set(); // obje id'leri — q-modu içerik yoklamasının kimlik eşleşmesi bunu kullanır
+        const seenVmName = new Set(); // makine SAYIMI ada göre teklenir: aynı makine yedek+replika bloklarında iki kez görünür
         const addTotals = (blk, rpKind) => {
             for (const v of blk.vms) {
-                const key = v.objId || v.name;
-                if (!seenObj.has(key)) {
-                    seenObj.add(key);
+                if (v.objId) seenObj.add(v.objId);
+                const key = v.name ? trLower(v.name) : v.objId;
+                if (!seenVmName.has(key)) {
+                    seenVmName.add(key);
                     out.totals.vms += 1;
                     if (v.active) out.totals.vmsActive += 1;
                     else out.totals.vmsStale += 1;
@@ -780,25 +820,80 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
         let repMatchIds = null; // desene uyan replika kayıt id'leri (yalnız vmFilter modunda dolar)
         if (vmMatch) {
             const have = new Set(matched.map((s) => s.id));
-            const candidates = backups.filter((b) => !have.has(b.jobId) && !objCache.has(b.id));
-            for (let i = 0; i < candidates.length; i += 4) {
-                await Promise.all(candidates.slice(i, i + 4).map(async (b) => {
-                    // Yük altında bu listeleme 95 sn'yi bulabiliyor (ölçüldü) — job
-                    // kaybolmasın diye 180 sn zaman aşımı + 1 tekrar
-                    const url = `/api/v1/backups/${encodeURIComponent(b.id)}/objects?limit=500`;
-                    let res = await restGet(srv, auth, url, 180000).catch(() => null);
-                    if (res?.status !== 200) res = await restGet(srv, auth, url, 180000).catch(() => null);
-                    if (res?.status !== 200) return;
-                    const objs = res.json?.data || [];
-                    objCache.set(b.id, objs);
-                    if (objs.some((o) => vmMatch(o.name))) {
-                        const st = states.find((s) => s.id === b.jobId);
-                        if (st && !have.has(st.id)) {
-                            have.add(st.id);
-                            matched.push(st);
+            // Makine evreni global /backupObjects listesinden kurulur (435 obje ~2 sn,
+            // ölçüldü) ve obje→yedek eşlemesi nokta listelerindeki backupId'den çıkar.
+            // Eski yol (her yedek kaydına /objects) SOBR'lı job'larda zaman aşımına düşüp
+            // müşterinin asıl yedek job'ını sessizce rapordan düşürüyordu.
+            vmObjIndex = new Map();
+            // Evren alınamazsa rapor SESSİZCE boş kalmasın: sayfa başına 1 tekrar,
+            // yine olmazsa sunucu raporu hatayla işaretlenir (hatalı sonuç önbelleğe
+            // girmez, zamanlanmış mail de temiz görünümlü boş rapor göndermez).
+            // Sayfalama sırasında kayma olabileceğinden objeler id ile teklenir.
+            const univ = [];
+            const seenObjIds = new Set();
+            let univTotal = null;
+            for (let skip = 0, page = 0; page < 40; page++, skip += 500) {
+                const uUrl = `/api/v1/backupObjects?limit=500&skip=${skip}`;
+                let res = await restGet(srv, auth, uUrl, 120000).catch(() => null);
+                if (!res || res.status !== 200) res = await restGet(srv, auth, uUrl, 120000).catch(() => null);
+                if (!res || res.status !== 200) {
+                    throw new Error(`Makine evreni alınamadı (backupObjects sayfa ${page + 1}): ${res ? 'HTTP ' + res.status : 'zaman aşımı/bağlantı hatası'}`);
+                }
+                const items = res.json?.data || [];
+                univTotal = res.json?.pagination?.total ?? univTotal;
+                for (const o of items) {
+                    if (o?.id && !seenObjIds.has(o.id)) { seenObjIds.add(o.id); univ.push(o); }
+                }
+                if (items.length < 500) break;
+                if (univTotal != null && univ.length >= univTotal) break;
+            }
+            if (univTotal != null && univ.length < univTotal) {
+                (out.warnings ||= []).push(`Makine evreninin tamamı taranamadı: ${univ.length}/${univTotal} obje (sayfa sınırı) — eksik makineler rapora girmemiş olabilir.`);
+            }
+            const hits = univ.filter((o) => vmMatch(o.name));
+            const ptFails = [];
+            for (let i = 0; i < hits.length; i += 8) {
+                await Promise.all(hits.slice(i, i + 8).map(async (obj) => {
+                    // Noktalar sayfalanır (4×500): yoğun snapshot'lı makinede eski zincir
+                    // ilk 500'ün altında kalıp job'ı eşleşme dışı bırakmasın
+                    const pts = [];
+                    for (let pskip = 0, pg = 0; pg < 4; pg++, pskip += 500) {
+                        const ptsUrl = `/api/v1/backupObjects/${encodeURIComponent(obj.id)}/restorePoints?limit=500&skip=${pskip}&orderColumn=CreationTime&orderAsc=false`;
+                        // Geçici bir hata makineyi rapordan düşürmesin: 1 tekrar hakkı
+                        let res = await restGet(srv, auth, ptsUrl, 90000).catch(() => null);
+                        if (!res || res.status !== 200) res = await restGet(srv, auth, ptsUrl, 90000).catch(() => null);
+                        if (!res || res.status !== 200) {
+                            // İlk sayfa bile yoksa makine kayıp sayılır ve raporda duyurulur;
+                            // sonraki sayfa düşerse eldeki en yeni noktalarla devam edilir
+                            if (pg === 0) ptFails.push(obj.name);
+                            break;
                         }
+                        const data = res.json?.data || [];
+                        pts.push(...data);
+                        if (data.length < 500) break;
+                    }
+                    const byBackup = new Map();
+                    for (const p of pts) {
+                        if (!p.backupId) continue;
+                        if (!byBackup.has(p.backupId)) byBackup.set(p.backupId, []);
+                        byBackup.get(p.backupId).push(p);
+                    }
+                    for (const [bid, chain] of byBackup) {
+                        if (!vmObjIndex.has(bid)) vmObjIndex.set(bid, []);
+                        vmObjIndex.get(bid).push({ obj, chain });
                     }
                 }));
+            }
+            if (ptFails.length) {
+                (out.warnings ||= []).push(`${ptFails.length} makinenin restore point listesi alınamadı, raporda eksikler: ${ptFails.slice(0, 8).join(', ')}${ptFails.length > 8 ? '…' : ''}`);
+            }
+            for (const b of backups) {
+                if (!vmObjIndex.has(b.id) || have.has(b.jobId)) continue;
+                const st = states.find((s) => s.id === b.jobId);
+                if (st && !have.has(st.id)) {
+                    have.add(st.id);
+                    matched.push(st);
+                }
             }
             // Replikasyon job'ları /backups'ta görünmez ve replika KAYIT adı kaynak VM
             // adını taşımaz (ör. hepsi "MusteriX-Replication") — kaynak VM adları nokta
@@ -953,9 +1048,8 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
         const included = new Set();
         for (const b of types === 'replica' ? [] : backups.filter((x) => !matchedIds.has(x.jobId))) {
             if (vmMatch) {
-                // VM filtresi modunda ölçüt içeriktir: ön taramada çekilen makine listesi
-                const objs = objCache.get(b.id) || [];
-                if (!objs.some((o) => vmMatch(o.name))) continue;
+                // VM filtresi modunda ölçüt içeriktir: evrende bu kayda zinciri olan makine var mı?
+                if (!vmObjIndex?.has(b.id)) continue;
                 included.add(b.id);
                 pushOrphan(b, await backupBlock(b), 'VM adı eşleşmesi');
             } else if (trLower(b.name).includes(q)) {
@@ -1119,7 +1213,7 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
                     t2.restorePoints += b.totalRestorePoints || 0;
                     t2[kind] += b.totalRestorePoints || 0;
                     for (const v of b.vms) {
-                        const key = v.objId || v.name;
+                        const key = v.name ? trLower(v.name) : v.objId;
                         if (!seen2.has(key)) {
                             seen2.add(key);
                             t2.vms += 1;

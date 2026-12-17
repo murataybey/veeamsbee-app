@@ -242,6 +242,9 @@ export async function reportToDocx(rep) {
         if (s.trimmedNote) {
             children.push(para(run(s.trimmedNote, { size: 15, color: COLOR.gray }), { after: 40 }));
         }
+        for (const w of s.warnings || []) {
+            children.push(para(run('⚠ ' + w, { size: 15, color: COLOR.warn }), { after: 40 }));
+        }
 
         for (const j of s.jobs) {
             const st = statusInfo(j);
@@ -595,6 +598,10 @@ export function reportToPdf(rep, stream) {
         }
         if (s.trimmedNote) {
             doc.font(F).fontSize(7.5).fillColor('#777777').text(s.trimmedNote, L, doc.y, { width: W });
+            doc.moveDown(0.3);
+        }
+        for (const w of s.warnings || []) {
+            doc.font(F).fontSize(8).fillColor(hx(COLOR.warn)).text('⚠ ' + w, L, doc.y, { width: W });
             doc.moveDown(0.3);
         }
 
