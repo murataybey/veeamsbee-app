@@ -132,7 +132,8 @@ export function listMailReports() {
     return entries;
 }
 
-export function addMailReport({ query, days, to, hour, types, vms, folder }) {
+// Giriş doğrulama hem kayıtlı zamanlamada hem anlık (kaydetmeyen) gönderimde ortak
+export function normalizeMailEntry({ query, days, to, hour, types, vms, folder }) {
     const entry = {
         id: 'mr-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
         query: String(query).trim(),
@@ -150,6 +151,11 @@ export function addMailReport({ query, days, to, hour, types, vms, folder }) {
     };
     if (!entry.query || entry.query.length < 2) throw new Error('Müşteri adı gerekli.');
     if (!entry.to.length) throw new Error('En az bir alıcı e-posta adresi gerekli.');
+    return entry;
+}
+
+export function addMailReport(body) {
+    const entry = normalizeMailEntry(body);
     entries.push(entry);
     persist();
     return entry;

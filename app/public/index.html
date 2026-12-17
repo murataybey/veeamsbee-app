@@ -744,6 +744,7 @@
           <div><label for="cTo">Alıcılar (virgül ya da noktalı virgülle)</label><input type="text" id="cTo" placeholder="rapor@musteri.com, yedek@musteri.com" required></div>
           <div style="display:flex;gap:8px">
             <button type="submit" class="btn primary">Kaydet</button>
+            <button type="button" class="btn" id="schedSendNow" title="Zamanlama kaydetmeden raporu şimdi üretip gönderir">📧 Şimdi Gönder</button>
             <button type="button" class="btn" id="schedCancel">Vazgeç</button>
           </div>
         </form>
@@ -1815,6 +1816,42 @@
   document.getElementById('schedNew').addEventListener('click', () => openSchedForm(null));
   document.getElementById('schedCancel').addEventListener('click', closeSchedForm);
 
+  function schedFormBody() {
+    return {
+      query: document.getElementById('cQuery').value,
+      folder: document.getElementById('cFolder').value,
+      vms: document.getElementById('cVms').value,
+      days: Number(document.getElementById('cDays').value),
+      hour: Number(cHourSel.value),
+      types: document.getElementById('cTypes').value,
+      to: document.getElementById('cTo').value,
+    };
+  }
+
+  // Anlık gönderim: zamanlama kaydetmeden formdaki kapsamı şimdi mail atar
+  document.getElementById('schedSendNow').addEventListener('click', async () => {
+    const btn = document.getElementById('schedSendNow');
+    const msg = document.getElementById('schedMsg');
+    msg.style.color = 'var(--muted)';
+    msg.textContent = 'Rapor üretiliyor ve gönderiliyor… (büyük ortamlarda birkaç dakika sürebilir)';
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/mailreports/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(schedFormBody()),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error);
+      msg.textContent = '✓ Gönderildi → ' + d.to.join(', ');
+      msg.style.color = 'var(--accent)';
+    } catch (err) {
+      msg.textContent = '✗ ' + err.message;
+      msg.style.color = 'var(--red)';
+    }
+    btn.disabled = false;
+  });
+
   document.getElementById('schedForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const msg = document.getElementById('schedMsg');
@@ -1823,15 +1860,7 @@
       const r = await fetch('/api/mailreports', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: document.getElementById('cQuery').value,
-          folder: document.getElementById('cFolder').value,
-          vms: document.getElementById('cVms').value,
-          days: Number(document.getElementById('cDays').value),
-          hour: Number(cHourSel.value),
-          types: document.getElementById('cTypes').value,
-          to: document.getElementById('cTo').value,
-        }),
+        body: JSON.stringify(schedFormBody()),
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error);

@@ -1076,6 +1076,59 @@ async function customerReportForServer(srv, q, days, types = 'all', vmSpec = nul
                 },
                 excludedStale: [...prot.values()].filter((e) => !e.active).length,
             };
+
+            // Dönemli rapor yalnız dönemi anlatır: eski/silinmiş makineler ve tamamen
+            // eskimiş bölümler (aylar önce kalkmış replikalar, bayat snapshot volümleri)
+            // detaylardan ve toplamlardan çıkarılır — koruma tablosu asıl sonucu verir,
+            // gizlenenler 'kapsam dışı' sayısında zaten görünür.
+            let hiddenVms = 0;
+            for (const job of out.jobs) {
+                const kept = [];
+                for (const b of job.backups || []) {
+                    const act = b.vms.filter((v) => v.active);
+                    if (!act.length) { hiddenVms += b.vms.length; continue; }
+                    if (act.length !== b.vms.length) {
+                        hiddenVms += b.vms.length - act.length;
+                        b.vms = act;
+                        b.totalRestorePoints = act.reduce((a, v) => a + (v.restorePoints || 0), 0);
+                        b.newestPoint = act.map((v) => v.newest).filter(Boolean).sort().at(-1) || null;
+                        b.oldestPoint = act.filter((v) => v.oldest).map((v) => v.oldest).sort()[0] || null;
+                    }
+                    b.activeCount = b.vms.length;
+                    b.staleCount = 0;
+                    kept.push(b);
+                }
+                job.backups = kept;
+            }
+            out.jobs = out.jobs.filter((j) => j.backups.length);
+            if (hiddenVms) {
+                out.trimmedNote = `Dönemli raporda ${hiddenVms} eski/silinmiş makine kaydı gizlendi (dönemsiz raporda görünürler).`;
+            }
+            // Toplamlar kalan bölümlerden yeniden kurulur
+            const t2 = { jobs: 0, healthy: 0, warning: 0, failed: 0, other: 0, vms: 0, vmsActive: 0, vmsStale: 0, restorePoints: 0, rpBackup: 0, rpSnapshot: 0, rpReplica: 0 };
+            const seen2 = new Set();
+            for (const j of out.jobs) {
+                t2.jobs += 1;
+                if (j.lastResult === 'Success') t2.healthy += 1;
+                else if (j.lastResult === 'Warning') t2.warning += 1;
+                else if (j.lastResult === 'Failed') t2.failed += 1;
+                else t2.other += 1;
+                for (const b of j.backups) {
+                    const isRep = j.kind === 'Replikasyon' || /^Replikalar/.test(b.name || '');
+                    const kind = isRep ? 'rpReplica' : (j.kind === 'Storage Snapshot' ? 'rpSnapshot' : 'rpBackup');
+                    t2.restorePoints += b.totalRestorePoints || 0;
+                    t2[kind] += b.totalRestorePoints || 0;
+                    for (const v of b.vms) {
+                        const key = v.objId || v.name;
+                        if (!seen2.has(key)) {
+                            seen2.add(key);
+                            t2.vms += 1;
+                            t2.vmsActive += 1;
+                        }
+                    }
+                }
+            }
+            out.totals = t2;
         }
     } catch (err) {
         out.error = String(err?.message || err);

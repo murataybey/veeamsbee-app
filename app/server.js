@@ -7,7 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startMonitor, forcePoll, getStatus, getEvents, summaryForDigest, customerReport, suggestNames, listVmFolders } from './monitor.js';
 import { reportToDocx, reportToPdf } from './report-export.js';
-import { mailConfigured, listMailReports, addMailReport, deleteMailReport, setMailReportEnabled, sendReportMail, startMailScheduler, getMailConfig, setMailConfig, testSmtp } from './mailer.js';
+import { mailConfigured, listMailReports, addMailReport, deleteMailReport, setMailReportEnabled, normalizeMailEntry, sendReportMail, startMailScheduler, getMailConfig, setMailConfig, testSmtp } from './mailer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -581,6 +581,17 @@ app.post('/api/mailreports', (req, res) => {
 app.get('/api/folders', async (_req, res) => {
     try {
         res.json({ folders: await listVmFolders() });
+    } catch (err) {
+        res.status(502).json({ error: String(err?.message || err) });
+    }
+});
+
+// Anlık gönderim: zamanlama kaydetmeden raporu üretip hemen mail atar
+app.post('/api/mailreports/send', async (req, res) => {
+    try {
+        const entry = normalizeMailEntry(req.body || {});
+        await sendReportMail(entry);
+        res.json({ ok: true, to: entry.to });
     } catch (err) {
         res.status(502).json({ error: String(err?.message || err) });
     }
