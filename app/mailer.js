@@ -225,48 +225,57 @@ async function sendReportMailCore(entry) {
     // Zamanlanmış rapor SADE tutulur: dönemde çalışan job koşuları,
     // makine adı + Success/Warning/Failed. Detaylı envanter raporu web ekranında.
     const rep = await simpleJobReport(entry.query, entry.days || 1, entry.types || 'all', entry.vms || null, entry.folder || null);
-    if (rep.servers.length && rep.servers.every((s) => s.error)) {
+    if (!rep.servers.length) {
+        throw new Error('Rapor üretecek etkin VBR sunucusu yok; rapor gönderilmedi.');
+    }
+    if (rep.servers.every((s) => s.error)) {
         throw new Error('Hiçbir Veeam sunucusuna erişilemedi; rapor gönderilmedi.');
+    }
+    // Veri boşsa ve bunun nedeni erişim/okuma sorunu olabilecekse yanıltıcı
+    // "koşu bulunamadı" maili GÖNDERİLMEZ — kayda hata düşülür. Sorunlar
+    // müşteri mailine hiçbir biçimde yazılmaz, yalnız loglanır.
+    if (!rep.vms.length && (rep.errorServers.length || rep.hadFetchIssues)) {
+        throw new Error(`Rapor verisi alınamadı (${rep.errorServers.length ? 'erişilemeyen sunucu: ' + rep.errorServers.join(', ') : 'görev listeleri okunamadı'}); eksik rapor gönderilmedi.`);
+    }
+    if (rep.errorServers.length || rep.warnings.length) {
+        console.warn(`rapor maili (${entry.query}): müşteri çıktısına yazılmayan sorunlar:`,
+            [...rep.errorServers.map((s) => s + ' erişilemedi'), ...rep.warnings].join(' | '));
     }
     const buf = await pdfBuffer(rep);
 
     const resColor = (r) => (r === 'Success' ? '#1D9E54' : r === 'Warning' ? '#D97706' : r === 'Failed' ? '#DC2626' : '#6B7480');
-    const g = { runs: 0, success: 0, warning: 0, failed: 0 };
-    let body = '';
-    for (const s of rep.servers) {
-        const parts = [];
-        if (s.error) parts.push(`<p style="color:#DC2626;margin:4px 0">${esc(s.error)}</p>`);
-        for (const w of s.warnings || []) parts.push(`<p style="color:#D97706;margin:4px 0">⚠ ${esc(w)}</p>`);
-        if (s.note) parts.push(`<p style="color:#6B7480;margin:4px 0">${esc(s.note)}</p>`);
-        for (const ses of s.sessions || []) {
-            g.runs += 1;
-            if (ses.result === 'Success') g.success += 1;
-            else if (ses.result === 'Warning') g.warning += 1;
-            else if (ses.result === 'Failed') g.failed += 1;
-            const vmRows = ses.vms.map((v) =>
-                `<tr><td style="padding:3px 10px 3px 0;border-bottom:1px solid #EEF1F3">${esc(v.name)}</td>`
-                + `<td style="padding:3px 0;border-bottom:1px solid #EEF1F3;text-align:right;font-weight:600;color:${resColor(v.result)}">${esc(v.result || '—')}</td></tr>`).join('');
-            parts.push(
-                `<div style="margin:12px 0 2px"><b>${esc(ses.job)}</b> <span style="color:#6B7480;font-size:12px">· ${esc(ses.kind)} · ${esc((ses.time || '').replace('T', ' ').slice(0, 16))}</span>`
-                + ` <span style="float:right;font-weight:700;color:${resColor(ses.result)}">${esc(ses.result || '—')}</span></div>`
-                + `<table style="width:100%;border-collapse:collapse;font-size:13px">${vmRows}</table>`);
-        }
-        if (parts.length) {
-            body += `<h3 style="margin:16px 0 4px;border-bottom:2px solid #333333;padding-bottom:3px">${esc(s.server)}</h3>` + parts.join('');
-        }
+    const showB = (rep.types || 'all') !== 'replica';
+    const showR = (rep.types || 'all') !== 'backup';
+    const sumParts = [];
+    if (showB && rep.summary.backup.total) {
+        const b = rep.summary.backup;
+        sumParts.push(`<b>Backup:</b> ${b.total} makine — <span style="color:#1D9E54">${b.ok} Success</span>${b.warn ? ` · <span style="color:#D97706">${b.warn} Warning</span>` : ''}${b.fail ? ` · <span style="color:#DC2626">${b.fail} Failed</span>` : ''}`);
     }
-    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222;max-width:720px">`
-        + `<h2 style="margin:0 0 4px">${esc(entry.query)} — Son ${rep.days} Gün Job Sonuçları</h2>`
-        + `<p style="color:#777777;margin:0 0 10px">${trDate()} · Siaflex Sbee${entry.folder ? ' · Klasör: ' + esc(entry.folder) : ''}${entry.vms ? ' · VM filtresi: ' + esc(entry.vms) : ''}</p>`
-        + `<p style="margin:0 0 6px"><b>${g.runs} koşu:</b> <span style="color:#1D9E54">${g.success} başarılı</span> · `
-        + `<span style="color:#D97706">${g.warning} uyarı</span> · <span style="color:#DC2626">${g.failed} başarısız</span></p>`
-        + body
+    if (showR && rep.summary.replica.total) {
+        const r = rep.summary.replica;
+        sumParts.push(`<b>Replikasyon:</b> ${r.total} makine — <span style="color:#1D9E54">${r.ok} Success</span>${r.warn ? ` · <span style="color:#D97706">${r.warn} Warning</span>` : ''}${r.fail ? ` · <span style="color:#DC2626">${r.fail} Failed</span>` : ''}`);
+    }
+    const cellStyle = 'padding:5px 10px;border-bottom:1px solid #EEF1F3';
+    const headRow = `<tr><th style="text-align:left;${cellStyle};border-bottom:2px solid #333333">Makine</th>`
+        + (showB ? `<th style="text-align:right;${cellStyle};border-bottom:2px solid #333333">Backup</th>` : '')
+        + (showR ? `<th style="text-align:right;${cellStyle};border-bottom:2px solid #333333">Replikasyon</th>` : '') + '</tr>';
+    const vmRows = rep.vms.map((v) => `<tr><td style="${cellStyle}">${esc(v.name)}</td>`
+        + (showB ? `<td style="${cellStyle};text-align:right;font-weight:600;color:${resColor(v.backup)}">${esc(v.backup || '—')}</td>` : '')
+        + (showR ? `<td style="${cellStyle};text-align:right;font-weight:600;color:${resColor(v.replica)}">${esc(v.replica || '—')}</td>` : '')
+        + '</tr>').join('');
+    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222222;max-width:680px">`
+        + `<h2 style="margin:0 0 4px">${esc(entry.query)} — Son ${rep.days} Gün Yedekleme Sonuçları</h2>`
+        + `<p style="color:#777777;margin:0 0 10px">${trDate()} · Siaflex Sbee</p>`
+        + (sumParts.length ? `<p style="margin:0 0 10px">${sumParts.join('<br>')}</p>` : '')
+        + (rep.vms.length
+            ? `<table style="width:100%;border-collapse:collapse;font-size:13px">${headRow}${vmRows}</table>`
+            : `<p style="color:#6B7480">Son ${rep.days} günde bu müşteriyle eşleşen job koşusu bulunamadı.</p>`)
         + `<p style="color:#9AA0A6;font-size:12px;margin-top:14px">Aynı içerik ekte PDF olarak da vardır.</p></div>`;
 
     await transport().sendMail({
         from: getMailConfig().from,
         to: entry.to.join(', '),
-        subject: `${entry.query} — Son ${rep.days} Gün Job Sonuçları (${trDate()})`,
+        subject: `${entry.query} — Son ${rep.days} Gün Yedekleme Sonuçları (${trDate()})`,
         html,
         attachments: [{
             filename: `rapor-${entry.query.replace(/[^\w-]+/g, '-')}-${new Date().toISOString().slice(0, 10)}.pdf`,

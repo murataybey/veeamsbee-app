@@ -534,10 +534,11 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
         vmFilter: vmSpec || null, folder: folderSpec || null,
         generatedAt: new Date().toISOString(), servers: [],
     };
-    for (const srv of listServers()) {
-        if (srv.product && srv.product !== 'vbr') continue;
+    // Sunucular paralel taranır: erişilemeyen bir sunucu (ör. kapalı lab)
+    // diğerlerinin raporunu bekletmesin
+    const srvList = listServers().filter((srv) => !srv.disabled && (!srv.product || srv.product === 'vbr'));
+    out.servers = await Promise.all(srvList.map(async (srv) => {
         const sres = { server: srv.name, sessions: [], warnings: [] };
-        out.servers.push(sres);
         try {
             const auth = await getToken(srv);
             let vmMatch = vmMatcher(vmSpec);
@@ -666,10 +667,81 @@ export async function simpleJobReport(name, days = 1, types = 'all', vmSpec = nu
             if (!sres.sessions.length && !sres.warnings.length) {
                 sres.note = `Son ${nDays} günde bu müşteriyle eşleşen job koşusu bulunamadı.`;
             }
+            // Makine bazında tür başına EN GÜNCEL sonuç — mail/PDF yalnız bunu
+            // gösterir: retry koşuları ve job-seviyesi sonuç rozetleri müşteriyi
+            // yanıltıyordu (job Failed olup müşterinin makineleri Success olabiliyor)
+            const vmAgg = new Map();
+            for (const r of collected) {
+                if (!r.rows) continue;
+                const kind = r.x.sessionType === 'ReplicaJob' ? 'replica' : 'backup';
+                const t = r.x.endTime || r.x.creationTime || null;
+                for (const v of r.rows) {
+                    // Yalnız TAMAMLANMIŞ görev sonuçları yarışır: koşmakta olan
+                    // oturumun InProgress/Pending görevleri son bitmiş sonucu ezmesin
+                    if (!/^(Success|Warning|Failed)$/.test(v.result || '')) continue;
+                    const key = trLower(String(v.name || ''));
+                    if (!vmAgg.has(key)) {
+                        vmAgg.set(key, { name: v.name, backup: null, backupTime: null, replica: null, replicaTime: null });
+                    }
+                    const e = vmAgg.get(key);
+                    // "En güncel" her yerde aynı ölçüyle: oturumun bitiş zamanı
+                    if (!e[kind] || new Date(t || 0).getTime() > new Date(e[kind + 'Time'] || 0).getTime()) {
+                        e[kind] = v.result;
+                        e[kind + 'Time'] = t;
+                    }
+                }
+            }
+            sres.vms = [...vmAgg.values()];
         } catch (err) {
             sres.error = String(err?.message || err);
         }
+        return sres;
+    }));
+
+    // Sunucular arası birleşik makine tablosu: aynı makine iki sunucuda da
+    // görünüyorsa tür başına en güncel zamanlı sonuç kazanır
+    const mergedVms = new Map();
+    for (const s of out.servers) {
+        if (s.error) continue;
+        for (const v of s.vms || []) {
+            const key = trLower(String(v.name || ''));
+            if (!mergedVms.has(key)) {
+                mergedVms.set(key, { ...v });
+                continue;
+            }
+            const e = mergedVms.get(key);
+            for (const k of ['backup', 'replica']) {
+                if (v[k] && (!e[k] || new Date(v[k + 'Time'] || 0).getTime() > new Date(e[k + 'Time'] || 0).getTime())) {
+                    e[k] = v[k];
+                    e[k + 'Time'] = v[k + 'Time'];
+                }
+            }
+        }
     }
+    const sevOrd = (r) => (r === 'Failed' ? 0 : r === 'Warning' ? 1 : r === 'Success' ? 3 : r ? 2 : 9);
+    const vmRank = (v) => Math.min(sevOrd(v.backup), sevOrd(v.replica));
+    out.vms = [...mergedVms.values()].sort((a, b) => vmRank(a) - vmRank(b) || String(a.name).localeCompare(String(b.name), 'tr'));
+    const cnt = (kind) => {
+        const c = { total: 0, ok: 0, warn: 0, fail: 0, other: 0 };
+        for (const v of out.vms) {
+            const r = v[kind];
+            if (!r) continue;
+            c.total += 1;
+            if (r === 'Success') c.ok += 1;
+            else if (r === 'Warning') c.warn += 1;
+            else if (r === 'Failed') c.fail += 1;
+            else c.other += 1;
+        }
+        return c;
+    };
+    out.summary = { backup: cnt('backup'), replica: cnt('replica') };
+    // Erişilemeyen sunucular müşteri mailine YAZILMAZ (istenen); gönderen taraf
+    // eksik veri riskine karşı bu listeye bakarak karar verir
+    out.errorServers = out.servers.filter((s) => s.error).map((s) => s.server);
+    // İç uyarılar (eksik görev listesi, bütçe aşımı): MÜŞTERİ ÇIKTISINA GİRMEZ;
+    // gönderen taraf loglar ve veri tamamen boşsa göndermeme kararında kullanır
+    out.warnings = out.servers.flatMap((s) => (s.warnings || []).map((w) => `${s.server}: ${w}`));
+    out.hadFetchIssues = out.warnings.length > 0;
     return out;
 }
 
@@ -1397,7 +1469,7 @@ export function customerReport(name, days, types = 'all', vms = null, folder = n
     if (hit && Date.now() - hit.ts < REPORT_CACHE_MS) return hit.promise;
 
     const promise = (async () => {
-        const servers = listServers();
+        const servers = listServers().filter((srv) => !srv.disabled);
         const qName = trLower(name).trim();
         const sections = await Promise.all(servers.map((srv) => customerReportForServer(srv, qName, days, types, vmSpec, folderSpec)));
         return {

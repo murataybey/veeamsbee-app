@@ -371,7 +371,9 @@ function findFont(bold) {
     return null;
 }
 
-// Zamanlanmış raporların SADE PDF'i: dönemdeki job koşuları, makine + sonuç.
+// Zamanlanmış raporların SADE PDF'i: tek tablo — makine adı + dönemdeki en
+// güncel Backup/Replikasyon sonucu. Job adları, sunucu bölümleri ve sunucu
+// hataları müşteri çıktısına girmez (hatalar gönderen tarafta değerlendirilir).
 // Detaylı envanter PDF'i (reportToPdf) manuel rapor ekranında kullanılmaya devam eder.
 export function simpleReportToPdf(rep, stream) {
     const doc = new PDFDocument({ margin: 46, size: 'A4', bufferPages: true });
@@ -382,79 +384,86 @@ export function simpleReportToPdf(rep, stream) {
     const R = doc.page.width - doc.page.margins.right;
     const W = R - L;
     const hx = (c) => '#' + c;
-    const pageBreak = (need = 60) => {
-        if (doc.y > doc.page.height - doc.page.margins.bottom - need) {
-            doc.addPage();
-            doc.y = doc.page.margins.top;
-            doc.x = L;
-        }
-    };
     const resColor = (r) => (r === 'Success' ? COLOR.ok : r === 'Warning' ? COLOR.warn : r === 'Failed' ? COLOR.fail : COLOR.gray);
-    const resText = (r) => (r === 'Success' ? 'Success' : r === 'Warning' ? 'Warning' : r === 'Failed' ? 'Failed' : (r || '—'));
+    const showB = (rep.types || 'all') !== 'replica';
+    const showR = (rep.types || 'all') !== 'backup';
 
     const lf = logoFile();
     if (lf) {
         try { doc.image(lf, R - 130, L - 12, { fit: [130, 36], align: 'right' }); } catch { /* logo okunamadı */ }
     }
-    doc.font(FB).fontSize(16).fillColor(hx(COLOR.dark)).text(`${rep.query} - Son ${rep.days} Gün Job Sonuçları`, L, 44, { width: W - 145 });
+    doc.font(FB).fontSize(16).fillColor(hx(COLOR.dark)).text(`${rep.query} - Son ${rep.days} Gün Yedekleme Sonuçları`, L, 44, { width: W - 145 });
     const sub = [`Dönem: son ${rep.days} gün`,
         rep.types === 'backup' ? 'Yalnız Backup' : rep.types === 'replica' ? 'Yalnız Replikasyon' : 'Backup + Replikasyon',
-        rep.folder ? `vCenter klasörü: ${rep.folder}` : null,
-        rep.vmFilter ? `VM filtresi: ${rep.vmFilter}` : null,
         `Rapor tarihi: ${fmt(rep.generatedAt)}`].filter(Boolean).join(' · ');
     doc.font(F).fontSize(8.5).fillColor(hx(COLOR.gray)).text(sub, L, doc.y + 3, { width: W - 145 });
-    doc.moveDown(0.8);
+    doc.moveDown(1.2);
 
-    for (const s of rep.servers) {
-        const hasContent = s.error || s.note || (s.sessions || []).length || (s.warnings || []).length;
-        if (!hasContent) continue;
-        pageBreak(80);
+    // Özet satırı
+    const sumBits = [];
+    if (showB && rep.summary?.backup?.total) {
+        const b = rep.summary.backup;
+        sumBits.push(`Backup: ${b.total} makine (${b.ok} Success${b.warn ? ` / ${b.warn} Warning` : ''}${b.fail ? ` / ${b.fail} Failed` : ''})`);
+    }
+    if (showR && rep.summary?.replica?.total) {
+        const r = rep.summary.replica;
+        sumBits.push(`Replikasyon: ${r.total} makine (${r.ok} Success${r.warn ? ` / ${r.warn} Warning` : ''}${r.fail ? ` / ${r.fail} Failed` : ''})`);
+    }
+    if (sumBits.length) {
+        doc.font(FB).fontSize(9.5).fillColor(hx(COLOR.dark)).text(sumBits.join('   ·   '), L, doc.y, { width: W });
+        doc.moveDown(0.6);
+    }
+    // İç uyarılar / sunucu hataları müşteri PDF'ine BİLEREK yazılmaz —
+    // gönderen taraf loglar; veri yoksa mail zaten gönderilmez
+
+    if (!(rep.vms || []).length) {
         doc.moveDown(0.5);
-        doc.font(FB).fontSize(12).fillColor(hx(COLOR.dark)).text(s.server, L, doc.y);
-        doc.moveDown(0.2);
-        if (s.error) {
-            doc.font(F).fontSize(9).fillColor(hx(COLOR.fail)).text(s.error, L, doc.y, { width: W });
-            continue;
-        }
-        for (const w of s.warnings || []) {
-            doc.font(F).fontSize(8).fillColor(hx(COLOR.warn)).text('⚠ ' + w, L, doc.y, { width: W });
-            doc.moveDown(0.2);
-        }
-        if (s.note) {
-            doc.font(F).fontSize(9).fillColor(hx(COLOR.gray)).text(s.note, L, doc.y, { width: W });
-            continue;
-        }
-        for (const ses of s.sessions) {
-            pageBreak(70);
-            doc.moveDown(0.5);
-            // Koşu başlığı: job · tür · zaman · SONUÇ
-            const y0 = doc.y;
-            doc.font(FB).fontSize(10).fillColor(hx(COLOR.dark)).text(`${ses.job}`, L, y0, { width: W - 170, lineBreak: false });
-            doc.font(F).fontSize(8.5).fillColor(hx(COLOR.gray)).text(`${ses.kind} · ${fmt(ses.time)}`, L, y0 + 13, { width: W - 170, lineBreak: false });
-            doc.font(FB).fontSize(10).fillColor(hx(resColor(ses.result))).text(resText(ses.result), L + W - 160, y0 + 4, { width: 160, align: 'right', lineBreak: false });
-            doc.y = y0 + 27;
-            // Makine tablosu: ad | sonuç
-            const colVm = W * 0.72;
-            let py = doc.y;
-            doc.moveTo(L, py).lineTo(R, py).lineWidth(0.7).strokeColor('#333333').stroke();
-            py += 3;
-            doc.font(FB).fontSize(8).fillColor(hx(COLOR.dark)).text('Makine', L + 2, py, { lineBreak: false });
-            doc.font(FB).fontSize(8).fillColor(hx(COLOR.dark)).text('Sonuç', L + colVm, py, { width: W - colVm - 2, align: 'right', lineBreak: false });
-            py += 13;
+        doc.font(F).fontSize(10).fillColor(hx(COLOR.gray))
+            .text(`Son ${rep.days} günde bu müşteriyle eşleşen job koşusu bulunamadı.`, L, doc.y, { width: W });
+    } else {
+        // Tek tablo: Makine | (Backup) | (Replikasyon)
+        const colRes = 110;
+        const colVm = W - colRes * ((showB ? 1 : 0) + (showR ? 1 : 0));
+        const header = (py0) => {
+            let py = py0;
+            doc.moveTo(L, py).lineTo(R, py).lineWidth(0.8).strokeColor('#333333').stroke();
+            py += 4;
+            doc.font(FB).fontSize(8.5).fillColor(hx(COLOR.dark)).text('Makine', L + 2, py, { lineBreak: false });
+            let x = L + colVm;
+            if (showB) { doc.font(FB).fontSize(8.5).text('Backup', x, py, { width: colRes - 4, align: 'right', lineBreak: false }); x += colRes; }
+            if (showR) { doc.font(FB).fontSize(8.5).text('Replikasyon', x, py, { width: colRes - 4, align: 'right', lineBreak: false }); }
+            py += 14;
             doc.moveTo(L, py - 2).lineTo(R, py - 2).lineWidth(0.4).strokeColor(hx(COLOR.rowline)).stroke();
-            for (const v of ses.vms) {
-                if (py > doc.page.height - doc.page.margins.bottom - 16) {
-                    doc.addPage();
-                    py = doc.page.margins.top;
-                }
-                doc.font(F).fontSize(8.2).fillColor(hx(COLOR.dark)).text(String(v.name), L + 2, py, { width: colVm - 6, lineBreak: false });
-                doc.font(FB).fontSize(8.2).fillColor(hx(resColor(v.result))).text(resText(v.result), L + colVm, py, { width: W - colVm - 2, align: 'right', lineBreak: false });
-                py += 12.5;
-                doc.moveTo(L, py - 2.5).lineTo(R, py - 2.5).lineWidth(0.3).strokeColor('#E3E7EA').stroke();
-            }
-            doc.y = py + 2;
-            doc.x = L;
+            return py;
+        };
+        let startY = doc.y + 2;
+        if (startY > doc.page.height - doc.page.margins.bottom - 60) {
+            doc.addPage();
+            startY = doc.page.margins.top;
         }
+        let py = header(startY);
+        for (const v of rep.vms) {
+            if (py > doc.page.height - doc.page.margins.bottom - 18) {
+                doc.addPage();
+                py = header(doc.page.margins.top);
+            }
+            // pdfkit width verilince lineBreak:false'a rağmen sarabiliyor —
+            // uzun ad satır düzenini bozmasın diye elle kısaltılır
+            const nm = String(v.name);
+            doc.font(F).fontSize(8.6).fillColor(hx(COLOR.dark)).text(nm.length > 55 ? nm.slice(0, 54) + '…' : nm, L + 2, py, { width: colVm - 8, lineBreak: false });
+            let x = L + colVm;
+            if (showB) {
+                doc.font(FB).fontSize(8.6).fillColor(hx(resColor(v.backup))).text(v.backup || '—', x, py, { width: colRes - 4, align: 'right', lineBreak: false });
+                x += colRes;
+            }
+            if (showR) {
+                doc.font(FB).fontSize(8.6).fillColor(hx(resColor(v.replica))).text(v.replica || '—', x, py, { width: colRes - 4, align: 'right', lineBreak: false });
+            }
+            py += 13.5;
+            doc.moveTo(L, py - 3).lineTo(R, py - 3).lineWidth(0.3).strokeColor('#E3E7EA').stroke();
+        }
+        doc.y = py + 2;
+        doc.x = L;
     }
 
     const range = doc.bufferedPageRange();
