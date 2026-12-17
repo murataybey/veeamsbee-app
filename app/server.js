@@ -488,11 +488,16 @@ function reportDays(req) {
     return Number.isFinite(d) && d >= 1 && d <= 90 ? d : null;
 }
 
+// Ortak job'ı paylaşan müşterileri ayırmak için VM adı deseni (örn. "musteri1-*, depo")
+function reportVms(req) {
+    return String(req.query.vms || '').trim().slice(0, 300) || null;
+}
+
 app.get('/api/report/customer', async (req, res) => {
     const name = reportName(req, res);
     if (!name) return;
     try {
-        res.json(await customerReport(name, reportDays(req), reportTypes(req)));
+        res.json(await customerReport(name, reportDays(req), reportTypes(req), reportVms(req)));
     } catch (err) {
         res.status(502).json({ error: String(err?.message || err) });
     }
@@ -507,7 +512,7 @@ app.get('/api/report/customer.docx', async (req, res) => {
     const name = reportName(req, res);
     if (!name) return;
     try {
-        const buf = await reportToDocx(await customerReport(name, reportDays(req), reportTypes(req)));
+        const buf = await reportToDocx(await customerReport(name, reportDays(req), reportTypes(req), reportVms(req)));
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
         res.setHeader('Content-Disposition', `attachment; filename="${exportFilename(name, 'docx')}"`);
         res.send(buf);
@@ -520,7 +525,7 @@ app.get('/api/report/customer.pdf', async (req, res) => {
     const name = reportName(req, res);
     if (!name) return;
     try {
-        const rep = await customerReport(name, reportDays(req), reportTypes(req));
+        const rep = await customerReport(name, reportDays(req), reportTypes(req), reportVms(req));
         res.setHeader('Content-Type', 'application/pdf');
         const mode = req.query.inline ? 'inline' : 'attachment';
         res.setHeader('Content-Disposition', `${mode}; filename="${exportFilename(name, 'pdf')}"`);

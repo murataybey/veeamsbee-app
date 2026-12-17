@@ -639,6 +639,8 @@
         <h2 style="margin-top:20px">Yeni Zamanlama</h2>
         <form id="mailForm" class="form-grid">
           <div><label for="mQuery">Müşteri / folder adı</label><input type="text" id="mQuery" required></div>
+          <div><label for="mVms">VM adı filtresi (ortak job'dan ayırmak için — isteğe bağlı)</label>
+            <input type="text" id="mVms" placeholder="örn. musteri1-* veya srv1, srv2 (boş = ada göre)"></div>
           <div><label for="mDays">Koruma penceresi</label>
             <select id="mDays">
               <option value="1">Son 1 gün</option>
@@ -699,6 +701,7 @@
           <input type="text" id="repName" placeholder="müşteri adı ya da job adı…" autocomplete="off">
           <div class="rep-sug" id="repSug" hidden></div>
         </div>
+        <input type="text" id="repVms" placeholder="VM filtresi (örn. musteri1-*)" title="Ortak job'dan müşteri ayırmak için VM adı deseni; virgülle birden çok desen, * joker. Boşsa ada göre eşleşir." style="width:180px" autocomplete="off">
         <select id="repDays" title="Koruma penceresi: makineler bu süre içinde yedeklenmiş mi?">
           <option value="">Dönemsiz</option>
           <option value="1">Son 1 gün</option>
@@ -1448,7 +1451,8 @@
     repOut.replaceChildren(el('div', 'rep-empty', 'Rapor hazırlanıyor…'));
     try {
       const days = document.getElementById('repDays').value;
-      const resp = await fetch('/api/report/customer?name=' + encodeURIComponent(name) + (days ? '&days=' + days : ''));
+      const vms = document.getElementById('repVms').value.trim();
+      const resp = await fetch('/api/report/customer?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '') + (vms ? '&vms=' + encodeURIComponent(vms) : ''));
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || resp.status);
       renderReport(data);
@@ -1463,7 +1467,8 @@
     const name = repName.value.trim();
     if (name.length < 2) { repName.focus(); return; }
     const days = document.getElementById('repDays').value;
-    window.location.href = '/api/report/customer.' + ext + '?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '');
+    const vms = document.getElementById('repVms').value.trim();
+    window.location.href = '/api/report/customer.' + ext + '?name=' + encodeURIComponent(name) + (days ? '&days=' + days : '') + (vms ? '&vms=' + encodeURIComponent(vms) : '');
   }
   document.getElementById('repDocx').addEventListener('click', () => downloadReport('docx'));
   document.getElementById('repPdf').addEventListener('click', () => downloadReport('pdf'));
@@ -1666,6 +1671,12 @@
         const t = el('div');
         const typeLbl = e.types === 'backup' ? 'Yalnız Backup' : e.types === 'replica' ? 'Yalnız Replika' : 'Backup + Replika';
         t.innerHTML = '<b>' + e.query + '</b> — ' + typeLbl + ' · son ' + e.days + ' gün · her gün ' + String(e.hour).padStart(2, '0') + ':00';
+        if (e.vms) {
+          const vf = el('span');
+          vf.style.cssText = 'font-size:12px;color:var(--muted)';
+          vf.textContent = ' · VM: ' + e.vms;
+          t.appendChild(vf);
+        }
         const sub = el('div');
         sub.style.cssText = 'font-size:12px;color:var(--muted)';
         sub.textContent = e.to.join(', ') + (e.lastResult ? ' · ' + e.lastResult : ' · henüz gönderilmedi');
@@ -1712,6 +1723,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: document.getElementById('mQuery').value,
+          vms: document.getElementById('mVms').value,
           days: Number(document.getElementById('mDays').value),
           hour: Number(mHourSel.value),
           types: document.getElementById('mTypes').value,

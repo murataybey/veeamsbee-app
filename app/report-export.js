@@ -58,13 +58,20 @@ function statusInfo(j) {
 }
 
 function reportParams(rep) {
-    return [
+    const kinds = rep.types === 'backup' ? 'Backup' : rep.types === 'replica' ? 'Replikasyon' : 'Backup, Replikasyon';
+    const rows = [
         ['Müşteri', rep.query],
-        ['Kapsam', 'Job adı ve vSphere resource pool / folder eşleşmesi'],
-        ['Sunucular', rep.servers.map((s) => s.server).join(', ') || '—'],
-        ['Job türleri', 'Backup, Replikasyon'],
-        ['Rapor tarihi', fmt(rep.generatedAt)],
+        ['Kapsam', rep.vmFilter
+            ? 'Adı desene uyan makineler (hangi job\'da olduklarından bağımsız)'
+            : 'Job adı ve vSphere resource pool / folder eşleşmesi'],
     ];
+    if (rep.vmFilter) rows.push(['VM filtresi', rep.vmFilter]);
+    rows.push(
+        ['Sunucular', rep.servers.map((s) => s.server).join(', ') || '—'],
+        ['Job türleri', kinds],
+        ['Rapor tarihi', fmt(rep.generatedAt)],
+    );
+    return rows;
 }
 
 /* ============================== WORD ============================== */

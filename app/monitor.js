@@ -445,7 +445,28 @@ function gfsText(g) {
     return p.length ? p.join(' · ') : null;
 }
 
-async function customerReportForServer(srv, q, days, types = 'all') {
+// "musteri1-*, depo" gibi virgüllü desen listesinden VM adı eşleştiricisi üretir.
+// '*' joker olarak çalışır (başta/sonda/ortada); jokersiz desen alt dize araması yapar.
+// Ortak job'ı paylaşan müşterileri makine adından ayırmak için kullanılır.
+function vmMatcher(spec) {
+    const pats = String(spec || '').split(',').map((s) => trLower(s).trim()).filter(Boolean);
+    if (!pats.length) return null;
+    const tests = pats.map((p) => {
+        if (p.includes('*')) {
+            const rx = new RegExp('^' + p.split('*').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+            return (name) => rx.test(name);
+        }
+        return (name) => name.includes(p);
+    });
+    // Replika/snapshot türevi adlar kaynak VM adına indirgenir ki tek desen hepsini yakalasın
+    return (raw) => {
+        const name = trLower(String(raw || '')).replace(/ \([^)]*\)$/, '').replace(/[_-]rep(lica)?$/, '');
+        return tests.some((t) => t(name));
+    };
+}
+
+async function customerReportForServer(srv, q, days, types = 'all', vmSpec = null) {
+    const vmMatch = vmMatcher(vmSpec);
     const out = { server: srv.name, jobs: [], totals: { jobs: 0, healthy: 0, warning: 0, failed: 0, other: 0, vms: 0, vmsActive: 0, vmsStale: 0, restorePoints: 0, rpBackup: 0, rpSnapshot: 0, rpReplica: 0 } };
     if (srv.product !== 'vbr') {
         out.error = 'Rapor şimdilik yalnızca VBR sunucularını destekliyor';
@@ -500,27 +521,36 @@ async function customerReportForServer(srv, q, days, types = 'all') {
         };
 
         const OBJ_CAP = 150;
+        // VM filtresi ön taraması makine listelerini bir kez çeker; backupBlock yeniden sorgulamaz
+        const objCache = new Map();
         const backupBlock = async (b, activeDays = 7) => {
-            void 0;
             let objErr = null;
-            // Yüklü sunucuda büyük listelemeler 20 sn'yi aşabiliyor: 90 sn + 1 tekrar
-            const objUrl = `/api/v1/backups/${encodeURIComponent(b.id)}/objects?limit=500`;
-            let objsRes = await restGet(srv, auth, objUrl, 90000).catch(() => null);
-            if (!objsRes) {
-                objsRes = await restGet(srv, auth, objUrl, 90000)
-                    .catch((e) => { objErr = String(e?.message || e); return null; });
+            let all;
+            if (objCache.has(b.id)) {
+                all = objCache.get(b.id);
+            } else {
+                // Yüklü sunucuda büyük makine listeleri 95 sn'yi bulabiliyor (ölçüldü):
+                // 180 sn + 1 tekrar — 90 sn iki denemede de yetmiyordu
+                const objUrl = `/api/v1/backups/${encodeURIComponent(b.id)}/objects?limit=500`;
+                let objsRes = await restGet(srv, auth, objUrl, 180000).catch(() => null);
+                if (!objsRes) {
+                    objsRes = await restGet(srv, auth, objUrl, 180000)
+                        .catch((e) => { objErr = String(e?.message || e); return null; });
+                }
+                if (!objErr && objsRes && objsRes.status !== 200) {
+                    objErr = `HTTP ${objsRes.status}${objsRes.json?.message ? ': ' + objsRes.json.message : ''}`;
+                }
+                all = objsRes?.json?.data || [];
+                if (objsRes?.status === 200) objCache.set(b.id, all);
             }
-            if (!objErr && objsRes && objsRes.status !== 200) {
-                objErr = `HTTP ${objsRes.status}${objsRes.json?.message ? ': ' + objsRes.json.message : ''}`;
-            }
-            const all = objsRes?.json?.data || [];
-            const objs = all.slice(0, OBJ_CAP);
+            const scoped = vmMatch ? all.filter((o) => vmMatch(o.name)) : all;
+            const objs = scoped.slice(0, OBJ_CAP);
             const vms = [];
             for (let i = 0; i < objs.length; i += 8) {
                 vms.push(...await Promise.all(objs.slice(i, i + 8).map((o) => backupVm(o, b.id, activeDays, dayWin))));
             }
             return {
-                name: b.name + (all.length > OBJ_CAP ? ` (ilk ${OBJ_CAP}/${all.length} makine)` : ''),
+                name: b.name + (scoped.length > OBJ_CAP ? ` (ilk ${OBJ_CAP}/${scoped.length} makine)` : ''),
                 activeCount: vms.filter((v) => v.active).length,
                 staleCount: vms.filter((v) => !v.active).length,
                 repository: b.repositoryName || null,
@@ -626,6 +656,8 @@ async function customerReportForServer(srv, q, days, types = 'all') {
             const oldestRes = { json: { data: [list[list.length - 1]] } };
             if (dayWin) {
                 for (const p of list) {
+                    // VM filtresi günlük sayımlara da uygulanır (nokta adı = kaynak VM adı)
+                    if (vmMatch && !vmMatch(p?.name || r.name)) continue;
                     const t = p?.creationTime ? new Date(p.creationTime).getTime() : 0;
                     if (t >= dayWin.cutoff) {
                         const day = String(p.creationTime).slice(0, 10);
@@ -647,11 +679,14 @@ async function customerReportForServer(srv, q, days, types = 'all') {
         const REPLICA_CAP = 150;
         const replicaBlock = async (list, activeDays = 7) => {
             const capped = list.slice(0, REPLICA_CAP);
-            const vms = [];
+            let vms = [];
             // Sunucuyu boğmamak için 8'erli gruplar halinde sorgula
             for (let i = 0; i < capped.length; i += 8) {
                 vms.push(...await Promise.all(capped.slice(i, i + 8).map((r) => replicaVm(r, activeDays))));
             }
+            // VM filtresi: replika KAYDININ adı kaynak VM adı değildir — güvenilir ad
+            // nokta kayıtlarından gelir, bu yüzden süzme noktalar çekildikten sonra yapılır
+            if (vmMatch) vms = vms.filter((v) => vmMatch(v.name));
             const times = vms.filter((v) => v.newest);
             return {
                 name: 'Replikalar' + (list.length > REPLICA_CAP ? ` (ilk ${REPLICA_CAP}/${list.length})` : ''),
@@ -665,12 +700,64 @@ async function customerReportForServer(srv, q, days, types = 'all') {
             };
         };
 
-        // Eşleşme: job adı q içerir YA DA job'ın kapsamındaki resource pool/folder/VM adı q içerir
+        // Eşleşme: job adı q içerir YA DA job'ın kapsamındaki resource pool/folder/VM adı q içerir.
+        // VM filtresi verilmişse müşteri adı eşleşmede KULLANILMAZ (yalnız başlıktır):
+        // seçici tamamen makine adı desenidir — ortak job'ı paylaşan müşteriler böyle ayrılır.
         const matched = states.filter((s) => {
-            if (trLower(s.name).includes(q)) return true;
             const inc = configs.get(s.id)?.virtualMachines?.includes || [];
+            if (vmMatch) return inc.some((o) => vmMatch(o.name));
+            if (trLower(s.name).includes(q)) return true;
             return inc.some((o) => trLower(o.name).includes(q));
         });
+        // Kapsamı folder/resource pool olan ortak job'larda VM adları konfigde görünmez —
+        // yedek içeriğini yoklayıp deseni tutan makinesi olan job'ları da kapsa
+        let repMatchIds = null; // desene uyan replika kayıt id'leri (yalnız vmFilter modunda dolar)
+        if (vmMatch) {
+            const have = new Set(matched.map((s) => s.id));
+            const candidates = backups.filter((b) => !have.has(b.jobId) && !objCache.has(b.id));
+            for (let i = 0; i < candidates.length; i += 4) {
+                await Promise.all(candidates.slice(i, i + 4).map(async (b) => {
+                    // Yük altında bu listeleme 95 sn'yi bulabiliyor (ölçüldü) — job
+                    // kaybolmasın diye 180 sn zaman aşımı + 1 tekrar
+                    const url = `/api/v1/backups/${encodeURIComponent(b.id)}/objects?limit=500`;
+                    let res = await restGet(srv, auth, url, 180000).catch(() => null);
+                    if (res?.status !== 200) res = await restGet(srv, auth, url, 180000).catch(() => null);
+                    if (res?.status !== 200) return;
+                    const objs = res.json?.data || [];
+                    objCache.set(b.id, objs);
+                    if (objs.some((o) => vmMatch(o.name))) {
+                        const st = states.find((s) => s.id === b.jobId);
+                        if (st && !have.has(st.id)) {
+                            have.add(st.id);
+                            matched.push(st);
+                        }
+                    }
+                }));
+            }
+            // Replikasyon job'ları /backups'ta görünmez ve replika KAYIT adı kaynak VM
+            // adını taşımaz (ör. hepsi "MusteriX-Replication") — kaynak VM adları nokta
+            // listesinden taranır: nokta.name = kaynak VM, nokta.replicaId = kayıt id.
+            // Ortamın tüm noktaları sayfalanarak bir kez gezilir (500'lük sayfalar).
+            repMatchIds = new Set();
+            if (types !== 'backup' && replicas.length) {
+                for (let skip = 0, page = 0; page < 30; page++, skip += 500) {
+                    const res = await restGet(srv, auth, `/api/v1/replicaPoints?limit=500&skip=${skip}`, 90000).catch(() => null);
+                    const pts = res?.json?.data || [];
+                    for (const p of pts) {
+                        if (p?.replicaId && vmMatch(p.name)) repMatchIds.add(p.replicaId);
+                    }
+                    if (pts.length < 500) break;
+                }
+                for (const r of replicas) {
+                    if (!repMatchIds.has(r.id)) continue;
+                    const st = states.find((s) => s.id === r.jobId);
+                    if (st && !have.has(st.id)) {
+                        have.add(st.id);
+                        matched.push(st);
+                    }
+                }
+            }
+        }
 
         for (const s of matched) {
             const isReplicaJob = /replica/i.test(s.type || '');
@@ -678,7 +765,7 @@ async function customerReportForServer(srv, q, days, types = 'all') {
             if (types === 'replica' && !isReplicaJob) continue;
             const cfg = configs.get(s.id);
             const inc = cfg?.virtualMachines?.includes || [];
-            const matchedScope = inc.filter((o) => trLower(o.name).includes(q)).map((o) => `${o.type}: ${o.name}`);
+            const matchedScope = vmMatch ? [] : inc.filter((o) => trLower(o.name).includes(q)).map((o) => `${o.type}: ${o.name}`);
             const job = {
                 name: s.name,
                 kind: /replica/i.test(s.type || '') ? 'Replikasyon' : 'Backup',
@@ -692,7 +779,7 @@ async function customerReportForServer(srv, q, days, types = 'all') {
                     || (cfg?.jobSettings?.restorePointsToKeep
                         ? `son ${cfg.jobSettings.restorePointsToKeep} restore point saklanır` : null)
                     || (cfg?.storage?.retentionPolicy ? JSON.stringify(cfg.storage.retentionPolicy) : null),
-                matchedVia: trLower(s.name).includes(q) ? 'job adı' : (matchedScope[0] || 'kapsam'),
+                matchedVia: vmMatch ? 'VM filtresi' : (trLower(s.name).includes(q) ? 'job adı' : (matchedScope[0] || 'kapsam')),
                 policy: {
                     schedule: scheduleText(cfg?.schedule),
                     gfs: gfsText(cfg?.storage?.gfsPolicy),
@@ -715,12 +802,15 @@ async function customerReportForServer(srv, q, days, types = 'all') {
                 addTotals(blk, 'rpBackup');
             }
 
-            // Replikasyon job'ı ise replika envanterini ekle
-            const jobReplicas = replicas.filter((r) => r.jobId === s.id);
+            // Replikasyon job'ı ise replika envanterini ekle. VM filtresi varken kayıt
+            // adına güvenme: hepsini çek, replicaBlock kaynak VM adına göre süzer
+            const jobReplicas = replicas.filter((r) => r.jobId === s.id && (!repMatchIds || repMatchIds.has(r.id)));
             if (jobReplicas.length) {
                 const blk = await replicaBlock(jobReplicas, activeDays);
-                job.backups.push(blk);
-                addTotals(blk, 'rpReplica');
+                if (blk.vms.length || !vmMatch) {
+                    job.backups.push(blk);
+                    addTotals(blk, 'rpReplica');
+                }
             }
 
             // Son çalışmanın makine bazında sonucu: "96 makineden 95 başarılı, 1 başarısız"
@@ -733,7 +823,8 @@ async function customerReportForServer(srv, q, days, types = 'all') {
                 if (lastDone) {
                     const tRes = await tryTwice(() => restGet(srv, auth,
                         `/api/v1/sessions/${encodeURIComponent(lastDone.id)}/taskSessions?limit=500`, 90000));
-                    const tasks = tRes.json?.data || [];
+                    // Ortak job'da son çalışma sonucu da yalnız bu müşterinin makineleriyle sınırlanır
+                    const tasks = (tRes.json?.data || []).filter((t) => !vmMatch || vmMatch(t.name));
                     if (tasks.length) {
                         const pick = (want) => tasks
                             .filter((t) => t.result?.result === want)
@@ -794,9 +885,17 @@ async function customerReportForServer(srv, q, days, types = 'all') {
             addTotals(blk, isDetached(b) ? 'rpSnapshot' : 'rpBackup');
         };
         const included = new Set();
-        for (const b of types === 'replica' ? [] : backups.filter((x) => !matchedIds.has(x.jobId) && trLower(x.name).includes(q))) {
-            included.add(b.id);
-            pushOrphan(b, await backupBlock(b), isDetached(b) ? 'snapshot/yedek adı' : 'yedek adı (job\'ı aktif listede yok)');
+        for (const b of types === 'replica' ? [] : backups.filter((x) => !matchedIds.has(x.jobId))) {
+            if (vmMatch) {
+                // VM filtresi modunda ölçüt içeriktir: ön taramada çekilen makine listesi
+                const objs = objCache.get(b.id) || [];
+                if (!objs.some((o) => vmMatch(o.name))) continue;
+                included.add(b.id);
+                pushOrphan(b, await backupBlock(b), 'VM adı eşleşmesi');
+            } else if (trLower(b.name).includes(q)) {
+                included.add(b.id);
+                pushOrphan(b, await backupBlock(b), isDetached(b) ? 'snapshot/yedek adı' : 'yedek adı (job\'ı aktif listede yok)');
+            }
         }
 
         // Adı eşleşmeyen snapshot/bağımsız yedekler: içerik yoklaması — makinelerinin
@@ -805,7 +904,8 @@ async function customerReportForServer(srv, q, days, types = 'all') {
             .filter((b) => isDetached(b) && !included.has(b.id) && !trLower(b.name).includes(q))
             .slice(0, 15);
         const tokens = matchTokens(q);
-        for (const b of types === 'replica' ? [] : probeCandidates) {
+        // VM filtresi modunda içerik yoklamasına gerek yok — ön tarama zaten tüm yedekleri gezdi
+        for (const b of (types === 'replica' || vmMatch) ? [] : probeCandidates) {
             const probe = await restGet(srv, auth, `/api/v1/backups/${encodeURIComponent(b.id)}/objects?limit=200`, 60000).catch(() => null);
             const objs = probe?.json?.data || [];
             if (!objs.length) continue;
@@ -841,23 +941,26 @@ async function customerReportForServer(srv, q, days, types = 'all') {
         }
 
         // Adı eşleşen ama eşleşen job'lara bağlı olmayan replikalar
-        const orphanReplicas = types === 'backup' ? [] : replicas.filter((r) => !matchedIds.has(r.jobId) && trLower(r.name || '').includes(q));
+        const orphanReplicas = types === 'backup' ? [] : replicas.filter((r) => !matchedIds.has(r.jobId)
+            && (vmMatch ? !!repMatchIds && repMatchIds.has(r.id) : trLower(r.name || '').includes(q)));
         if (orphanReplicas.length) {
             const blk = await replicaBlock(orphanReplicas);
-            out.jobs.push({
-                name: 'Replikalar (ad eşleşmesi)',
-                kind: 'Replikasyon',
-                type: null,
-                status: null,
-                lastResult: null,
-                lastRun: null,
-                nextRun: null,
-                retention: null,
-                matchedVia: 'replika adı',
-                backups: [blk],
-            });
-            out.totals.jobs += 1;
-            addTotals(blk, 'rpReplica');
+            if (!vmMatch || blk.vms.length) {
+                out.jobs.push({
+                    name: 'Replikalar (ad eşleşmesi)',
+                    kind: 'Replikasyon',
+                    type: null,
+                    status: null,
+                    lastResult: null,
+                    lastRun: null,
+                    nextRun: null,
+                    retention: null,
+                    matchedVia: vmMatch ? 'VM filtresi' : 'replika adı',
+                    backups: [blk],
+                });
+                out.totals.jobs += 1;
+                addTotals(blk, 'rpReplica');
+            }
         }
 
         // --- Koruma Durumu (son N gün): aktif makine başına son yedek/replika ---
@@ -919,19 +1022,21 @@ async function customerReportForServer(srv, q, days, types = 'all') {
 const REPORT_CACHE_MS = 10 * 60 * 1000;
 const reportCache = new Map(); // q -> { ts, promise }
 
-export function customerReport(name, days, types = 'all') {
-    const q = trLower(name).trim() + '|' + (days || 0) + '|' + types;
+export function customerReport(name, days, types = 'all', vms = null) {
+    const vmSpec = String(vms || '').trim() || null;
+    const q = trLower(name).trim() + '|' + (days || 0) + '|' + types + '|' + (vmSpec ? trLower(vmSpec) : '');
     const hit = reportCache.get(q);
     if (hit && Date.now() - hit.ts < REPORT_CACHE_MS) return hit.promise;
 
     const promise = (async () => {
         const servers = listServers();
         const qName = trLower(name).trim();
-        const sections = await Promise.all(servers.map((srv) => customerReportForServer(srv, qName, days, types)));
+        const sections = await Promise.all(servers.map((srv) => customerReportForServer(srv, qName, days, types, vmSpec)));
         return {
             query: name,
             days: days || null,
             types,
+            vmFilter: vmSpec,
             generatedAt: new Date().toISOString(),
             servers: sections,
         };
